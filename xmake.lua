@@ -19,6 +19,8 @@ add_rules("mode.debug", "mode.release")
 set_policy("build.ccache", false)
 set_defaultmode("debug")
 
+set_config("builddir", ".build")
+
 option("cplusplus", {default = false, description = "Compile the C sources as C++11 (like CPLUSPLUS=1)."})
 option("asan",      {default = false, description = "Build with AddressSanitizer (like ASAN=1)."})
 option("ubsan",     {default = false, description = "Build with UndefinedBehaviorSanitizer (like UBSAN=1)."})
