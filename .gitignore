@@ -2,8 +2,6 @@
 .*
 !.gitignore
 
-/build/
-
 # Python cache
 __pycache__/
 
