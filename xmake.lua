@@ -21,10 +21,10 @@ set_defaultmode("debug")
 
 set_config("builddir", ".build")
 
-option("cplusplus", {default = false, description = "Compile the C sources as C++11 (like CPLUSPLUS=1)."})
-option("asan",      {default = false, description = "Build with AddressSanitizer (like ASAN=1)."})
-option("ubsan",     {default = false, description = "Build with UndefinedBehaviorSanitizer (like UBSAN=1)."})
-option("tsan",      {default = false, description = "Build with ThreadSanitizer (like TSAN=1)."})
+option("cplusplus", { default = false, description = "Compile the C sources as C++11 (like CPLUSPLUS=1)." })
+option("asan",      { default = false, description = "Build with AddressSanitizer (like ASAN=1)." })
+option("ubsan",     { default = false, description = "Build with UndefinedBehaviorSanitizer (like UBSAN=1)." })
+option("tsan",      { default = false, description = "Build with ThreadSanitizer (like TSAN=1)." })
 
 -- python3 on Unix, python on Windows
 local function python(find_tool)
@@ -71,8 +71,7 @@ elseif is_mode("release") then
     add_cxflags("-U_FORTIFY_SOURCE", { tools = { "gcc", "clang" }})
 
     if not is_plat("windows", "mingw") then
-        add_cxflags("-fno-stack-clash-protection",
-                    "-fno-asynchronous-unwind-tables", "-fno-unwind-tables", {tools = {"gcc", "clang"}})
+        add_cxflags("-fno-stack-clash-protection", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables", {tools = {"gcc", "clang"}})
     end
 
     add_ldflags("-Wl,--gc-sections", "-Wl,--build-id=none", {tools = {"gcc", "clang"}})
