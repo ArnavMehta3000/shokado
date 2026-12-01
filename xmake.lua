@@ -66,17 +66,15 @@ if is_mode("debug") then
     add_defines("BENTO_DEBUG")
 elseif is_mode("release") then
     add_defines("NDEBUG")
-    set_strip("all")
-    add_cxflags("-fno-ident",
-    			"-fno-stack-protector",
-       			"-fcf-protection=none",
-                "-ffunction-sections",
-                "-fdata-sections", { tools = {"gcc", "clang" }})
+	set_strip("all")
+    add_cxflags("-fno-ident", "-fno-stack-protector", "-fcf-protection=none", "-ffunction-sections", "-fdata-sections", { tools = {"gcc", "clang" }})
     add_cxflags("-U_FORTIFY_SOURCE", { tools = { "gcc", "clang" }})
+
     if not is_plat("windows", "mingw") then
         add_cxflags("-fno-stack-clash-protection",
                     "-fno-asynchronous-unwind-tables", "-fno-unwind-tables", {tools = {"gcc", "clang"}})
     end
+
     add_ldflags("-Wl,--gc-sections", "-Wl,--build-id=none", {tools = {"gcc", "clang"}})
 end
 
