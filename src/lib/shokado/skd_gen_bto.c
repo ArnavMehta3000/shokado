@@ -63,6 +63,11 @@ static const SKDString SKD_GEN_BTO_INTERPOLATES[] = {
 #include "tab/ir_interpolate.inl"
 };
 
+static const SKDString SKD_GEN_BTO_SAMPLINGS[] = {
+#define SKD(name, ...) SKD_STRING_INIT("SKD_IR_SAMPLING_" #name),
+#include "tab/ir_sampling.inl"
+};
+
 static const SKDString SKD_GEN_BTO_SCALARS[] = {
 #define SKD(name, ...) SKD_STRING_INIT("SKD_SCALAR_KIND_" #name),
 #include "tab/scalar_kind.inl"
@@ -93,6 +98,11 @@ static const SKDString SKD_GEN_BTO_LINKAGES[] = {
 #include "tab/ir_linkage.inl"
 };
 
+static const SKDString SKD_GEN_BTO_INLINES[] = {
+#define SKD(name, ...) SKD_STRING_INIT("SKD_IR_INLINE_" #name),
+#include "tab/ir_inline.inl"
+};
+
 static const SKDString SKD_GEN_BTO_STORAGES[] = {
 #define SKD(name, ...) SKD_STRING_INIT("SKD_IR_STORAGE_" #name),
 #include "tab/ir_storage.inl"
@@ -111,27 +121,13 @@ static SKDStream* skd_gen_bto_indent(const SKDGenBTO* gen) {
 
 #define skd_gen_bto_line(gen, ...) skd_fmt(skd_gen_bto_indent(gen), __VA_ARGS__)
 
-static SKDStream* skd_gen_bto_quote(SKDStream* stream, SKDString text) {
-	skd_stream_print_char(stream, '"');
-	for skd_slice_each(const SKDUint8, elem, text) {
-		const SKDUint8 c = *elem;
-		if (c < 0x20 || c > 0x7e || c == '"' || c == '\\') {
-			skd_fmt(stream, "\\{}{}{}", (c >> 6) & 7, (c >> 3) & 7, c & 7);
-		} else {
-			skd_stream_print_char(stream, c);
-		}
-	}
-	skd_stream_print_char(stream, '"');
-	return stream;
-}
-
 #define skd_gen_bto_print_named(gen, text, name) \
 	skd_gen_bto_print_named_((gen), SKD_STRING(text), (name))
 
 // Print the start of a line up to the quoted name. The rest of the line is left to the caller.
 static SKDStream* skd_gen_bto_print_named_(const SKDGenBTO* gen, SKDString text, SKDString name) {
 	skd_stream_print(skd_gen_bto_indent(gen), text);
-	return skd_gen_bto_quote(gen->base.stream, name);
+	return skd_stream_print_quoted(gen->base.stream, name);
 }
 
 static void skd_gen_bto_open(SKDGenBTO* gen) {
@@ -200,7 +196,9 @@ static void skd_gen_bto_write_attributes(SKDGenBTO* gen, const SKDType* type) {
 		skd_gen_bto_line(gen, "t.as.param.values.length = {};\n", skd_slice_length(values));
 	} else if (type->kind == SKD_TYPE_KIND_SIGNATURE) {
 		const SKDUint64 contexts = type->as.signature.contexts;
+		const SKDUint64 implicits = type->as.signature.implicits;
 		skd_gen_bto_line(gen, "t.as.signature.arity = {};\n", (SKDUint64)type->as.signature.arity);
+		skd_gen_bto_line(gen, "t.as.signature.implicits = {};\n", implicits);
 		skd_gen_bto_line(gen, "t.as.signature.contexts = {};\n", contexts);
 		skd_gen_bto_line(gen, "t.as.signature.consts = {};\n", type->as.signature.consts);
 		skd_gen_bto_line(gen, "t.as.signature.constant = {};\n", type->as.signature.constant);
@@ -378,7 +376,7 @@ static void skd_gen_bto_write_header(SKDGenBTO* gen) {
 		skd_gen_bto_clone_string(gen, file->name, "skd_slice_addr(m->files, {})->name", i);
 		skd_gen_bto_clone_string(gen, file->path, "skd_slice_addr(m->files, {})->path", i);
 		skd_gen_bto_line(gen, "skd_memory_copy(skd_slice_addr(m->files, {})->hash.bytes, ", i);
-		skd_fmt(skd_gen_bto_quote(stream, hash), ", {});\n", skd_string_length(hash));
+		skd_fmt(skd_stream_print_quoted(stream, hash), ", {});\n", skd_string_length(hash));
 	}
 	skd_fmt(stream, "\treturn true;\n}}\n\n");
 }
@@ -508,20 +506,22 @@ static SKDStream* skd_gen_bto_print_target(const SKDGenBTO* gen, SKDIRValue valu
 	return stream;
 }
 
-static void skd_gen_bto_print_operands(const SKDGenBTO* gen, const SKDIRInst* inst, SKDBool comma) {
-	for skd_slice_enumerate(i, skd_ir_operands(inst)) {
-		skd_stream_print(gen->base.stream, comma || i != 0 ? SKD_STRING(", ") : SKD_STRING(" "));
+static void skd_gen_bto_print_operands(const SKDGenBTO* gen, const SKDIRInst* inst, SKDLength first,
+                                       SKDBool comma)
+{
+	for (SKDLength n = skd_slice_length(skd_ir_operands(inst)), i = first; i < n; i++) {
+		skd_stream_print(gen->base.stream, comma || i != first ? SKD_STRING(", ") : SKD_STRING(" "));
 		skd_gen_bto_print_operand(gen, inst, i);
 	}
 }
 
-static void skd_gen_bto_open_array(SKDGenBTO* gen, const SKDIRInst* inst) {
+static void skd_gen_bto_open_array(SKDGenBTO* gen, const SKDIRInst* inst, SKDLength first) {
 	skd_gen_bto_open(gen);
-	if (skd_slice_length(skd_ir_operands(inst)) == 0) {
+	if (skd_slice_length(skd_ir_operands(inst)) == first) {
 		return;
 	}
 	skd_gen_bto_line(gen, "const SKDIROperand o[] = {{");
-	skd_gen_bto_print_operands(gen, inst, false);
+	skd_gen_bto_print_operands(gen, inst, first, false);
 	skd_fmt(gen->base.stream, " }};\n");
 }
 
@@ -593,7 +593,7 @@ static void skd_gen_bto_write_terminator(SKDGenBTO* gen, const SKDIRInst* inst) 
 	} else if (opcode != SKD_IR_RETURN || count == 0) {
 		skd_gen_bto_line(gen, "skd_ir_build_terminator(b, {}, SKD_NULLPTR, 0);\n", name);
 	} else {
-		skd_gen_bto_open_array(gen, inst);
+		skd_gen_bto_open_array(gen, inst, 0);
 		skd_gen_bto_line(gen, "skd_ir_build_terminator(b, SKD_IR_RETURN, o, {});\n", count);
 		skd_gen_bto_close(gen);
 	}
@@ -614,19 +614,21 @@ static void skd_gen_bto_write_single(SKDGenBTO* gen, const SKDIRInst* inst) {
 	const SKDIRValue result = skd_ir_result(inst);
 	const SKDLength count = skd_slice_length(skd_ir_operands(inst));
 	const SKDUint32 type = skd_gen_bto_index(gen, skd_ir_value_type(gen->base.function, result));
-	if (skd_ir_is_typed(opcode)) {
-		const SKDType* const from = skd_slice_load(gen->base.module->named, skd_ir_index(inst, 0));
+	if (skd_ir_names_type(opcode)) {
+		const SKDType* const named = skd_slice_load(gen->base.module->named, skd_ir_index(inst, 0));
+		const SKDString list = skd_gen_bto_list_of(count - 1, "o");
+		skd_gen_bto_open_array(gen, inst, 1);
 		SKDStream* const stream = skd_gen_bto_print_target(gen, result);
-		skd_fmt(stream, "skd_ir_build_cast(b, {}, T[{}], ", name, type);
-		skd_gen_bto_print_operand(gen, inst, 1);
-		skd_fmt(stream, ", T[{}]);\n", skd_gen_bto_index(gen, from));
+		skd_fmt(stream, "skd_ir_build_typed(b, {}, T[{}], T[{}], {}, {});\n", name, type,
+			skd_gen_bto_index(gen, named), list, count - 1);
+		skd_gen_bto_close(gen);
 	} else if (count != 0 && count <= 3) {
 		SKDStream* const stream = skd_gen_bto_print_target(gen, result);
 		skd_fmt(stream, "{}(b, {}, T[{}]", SKD_GEN_BTO_HELPERS[count], name, type);
-		skd_gen_bto_print_operands(gen, inst, true);
+		skd_gen_bto_print_operands(gen, inst, 0, true);
 		skd_fmt(stream, ");\n");
 	} else {
-		skd_gen_bto_open_array(gen, inst);
+		skd_gen_bto_open_array(gen, inst, 0);
 		SKDStream* const stream = skd_gen_bto_print_target(gen, result);
 		const SKDString list = skd_gen_bto_list_of(count, "o");
 		skd_fmt(stream, "{}(b, {}, T[{}], {}, {});\n", SKD_GEN_BTO_HELPERS[0], name, type, list, count);
@@ -640,7 +642,7 @@ static void skd_gen_bto_write_general(SKDGenBTO* gen, const SKDIRInst* inst, SKD
 	SKDStream* const stream = gen->base.stream;
 	const SKDIRValue result = skd_ir_result(inst);
 	const SKDLength count = skd_slice_length(skd_ir_operands(inst));
-	skd_gen_bto_open_array(gen, inst);
+	skd_gen_bto_open_array(gen, inst, 0);
 	if (n_results != 0) {
 		skd_gen_bto_line(gen, "const SKDType* r[] = {{");
 		for (SKDLength i = 0; i < n_results; i++) {
@@ -762,7 +764,9 @@ static void skd_gen_bto_write_bindings_(SKDGenBTO* gen, SKDIRBindings bindings, 
 	for skd_slice_each(const SKDIRBinding, binding, bindings) {
 		const SKDString kind = SKD_GEN_BTO_BINDS[binding->kind];
 		const SKDString mode = SKD_GEN_BTO_INTERPOLATES[binding->interpolate];
-		skd_gen_bto_line(gen, "\t{{ {}, {}, {}, {} }},\n", binding->number, kind, mode, binding->index);
+		const SKDString sampling = SKD_GEN_BTO_SAMPLINGS[binding->sampling];
+		skd_gen_bto_line(gen, "\t{{ {}, {}, {}, {}, {} }},\n", binding->number, kind, mode,
+			binding->index, sampling);
 	}
 	skd_gen_bto_line(gen, "}};\n");
 	skd_gen_bto_line(gen,
@@ -836,16 +840,16 @@ static void skd_gen_bto_write_function(SKDGenBTO* gen, SKDLength function_id) {
 		skd_gen_bto_line(gen, "f->method = 1;\n");
 	}
 	if (fn->inlining != SKD_IR_INLINE_AUTO) {
-		const SKDString inlining = fn->inlining == SKD_IR_INLINE_ALWAYS
-			? SKD_STRING("SKD_IR_INLINE_ALWAYS")
-			: SKD_STRING("SKD_IR_INLINE_NEVER");
-		skd_gen_bto_line(gen, "f->inlining = {};\n", inlining);
+		skd_gen_bto_line(gen, "f->inlining = {};\n", SKD_GEN_BTO_INLINES[fn->inlining]);
 	}
 	skd_gen_bto_write_scope(gen, fn);
 	for (SKDLength n = SKD_COUNTOF(fn->workgroup), i = 0; i < n; i++) {
 		if (fn->workgroup[i] != 0) {
 			skd_gen_bto_line(gen, "f->workgroup[{}] = {};\n", i, fn->workgroup[i]);
 		}
+	}
+	if (fn->workgroup_limit != 0) {
+		skd_gen_bto_line(gen, "f->workgroup_limit = {};\n", fn->workgroup_limit);
 	}
 	if (body->fast != 0) {
 		skd_gen_bto_line(gen, "skd_ir_builder_block(b, 0)->fast = {};\n", body->fast);

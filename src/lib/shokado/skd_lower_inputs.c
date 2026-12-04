@@ -40,7 +40,7 @@ static void skd_lower_inputs_values(SKDLowerInputs* inputs, SKDIRSlot* slot) {
 		: skd_ir_edit_type(&pass->editor, skd_ir_result(inst));
 	if (opcode == SKD_IR_CALL) {
 		skd_lower_inputs_call(inputs, slot);
-	} else if (type && skd_lower_inputs_is_empty(type)) {
+	} else if (skd_lower_inputs_is_empty(type)) {
 		skd_ir_inst_erase(pass->module, pass->function, inst);
 		skd_ir_inst_nop(inst);
 		pass->changed++;
@@ -122,6 +122,7 @@ static void skd_lower_inputs_signature(SKDLowerInputs* inputs, SKDIRFunction* fn
 	if (n_params == skd_slice_length(params)) {
 		return;
 	}
+	fn->method = fn->method && !skd_lower_inputs_is_empty(skd_slice_load(params, 0));
 	value.parts = skd_agg(SKDTypes){ parts, 1 + n_params };
 	value.as.signature.arity = n_params;
 	value.as.signature.contexts = n_contexts;

@@ -8,6 +8,7 @@
 #include "bto_config.h"
 #include "bto_lex.h"
 #include "skd_const.h"
+#include "skd_ir.h"
 
 SKD_EXTERN_C_BEGIN
 
@@ -22,6 +23,7 @@ typedef struct BTOASTStmt     BTOASTStmt;
 typedef struct BTOASTExpr     BTOASTExpr;
 typedef struct BTOASTRef      BTOASTRef;
 typedef struct BTOASTDecl     BTOASTDecl;
+typedef struct BTOASTPart     BTOASTPart;
 typedef struct BTOAST         BTOAST;
 typedef struct BTOParser      BTOParser;
 typedef SKDSlice(BTOASTNode*) BTOASTNodes;
@@ -31,6 +33,30 @@ enum BTOASTKind {
 #include "tab/ast.inl"
 };
 typedef enum BTOASTKind BTOASTKind;
+
+// Attributes by ID: the rows of tab/attribute.inl, then the builtins of SKDIRBuiltin from
+// BTO_ATTR_BUILTINS. Names that are neither are BTO_ATTR_UNKNOWN.
+enum BTOAttr {
+#define BTO(name, ...) BTO_ATTR_##name,
+#include "tab/attribute.inl"
+	BTO_ATTR_BUILTINS,
+	BTO_ATTR_UNKNOWN = 63
+};
+typedef enum BTOAttr BTOAttr;
+
+#define BTO_ATTR_BUILTIN(name) ((BTOAttr)(BTO_ATTR_BUILTINS + SKD_IR_BUILTIN_##name))
+
+enum BTOBracket {
+	BTO_BRACKET_ARRAY,
+	BTO_BRACKET_TABLE,
+	BTO_BRACKET_LAYER,
+	BTO_BRACKET_VECTOR,
+	BTO_BRACKET_MATRIX,
+	BTO_BRACKET_IMAGE,
+	BTO_BRACKET_SAMPLED,
+	BTO_BRACKET_TEXTURE
+};
+typedef enum BTOBracket BTOBracket;
 
 enum BTOASTClass {
 	BTO_AST_CLASS_NODE,
@@ -45,6 +71,7 @@ typedef enum BTOASTClass BTOASTClass;
 struct BTOASTNode {
 	SKDUint8       kind;
 	SKDUint8       op;
+	SKDUint8       constancy; // bits of BTOSemaConst, set by sema
 	SKDUint32      count;
 	SKDLocation    location[2];
 	const SKDType* resolved;
@@ -54,6 +81,11 @@ struct BTOASTNode {
 struct BTOASTLiteral {
 	BTOASTNode node;
 	SKDString  text;
+	SKDUint64  integer;
+	SKDUint64  truncated; // magnitude of a float literal truncated toward zero
+	SKDUint32  single;    // f32 bits of a number literal
+	SKDUint32  half;      // f32 bits of a number literal rounded to f16
+	SKDBool    fits;
 };
 
 struct BTOASTStmt {
@@ -71,7 +103,7 @@ struct BTOASTExpr {
 struct BTOASTRef {
 	BTOASTExpr  expr;
 	SKDString   name;
-	SKDUint32   index; // position of a field or enumerator, or scope with stages above it for a function, set by sema
+	SKDUint32   index; // position of a field or enumerator, or scope with stages above it for a function, set by sema, the BTOAttr of an attribute, or the SKDSpace of a space plus 1
 	SKDLocation at;
 };
 
@@ -79,12 +111,38 @@ struct BTOASTDecl {
 	BTOASTRef   ref;
 	BTOASTNode* attrs;
 	SKDString   doc;
+	SKDUint64   attributes; // bit per BTOAttr of the attributes, set by bto_ast_mark_attrs
+	SKDUint8    stage;      // SKDIRStage of an entry point, SKD_IR_STAGE_COUNT for a bad stage
+	SKDUint8    bind;       // SKDIRBind of a field's first binding attribute
+	SKDUint8    binding;    // BTOAttr of a field's first binding attribute
+	SKDUint32   second;     // position of a field's second binding attribute plus 1, or 0
 };
 
-static const SKDUint8 BTO_AST_CLASSES[] = {
-#define BTO(name, text, cls, ...) BTO_AST_CLASS_##cls,
-#include "tab/ast.inl"
+struct BTOASTPart {
+	BTOASTNode*    item;
+	const SKDType* type;
+	SKDLength      child;
+	SKDLength      part;
+	SKDLength      slot;
+	SKDLength      offset;
 };
+
+enum BTOASTSubject {
+	BTO_AST_ON_FN    = 1, BTO_AST_ON_ENTRY = 2, BTO_AST_ON_TYPE = 4,
+	BTO_AST_ON_CONST = 8, BTO_AST_ON_FIELD = 16, BTO_AST_ON_BLOCK = 32, BTO_AST_ON_STRUCT = 64
+};
+typedef enum BTOASTSubject BTOASTSubject;
+
+typedef struct BTOASTKindRow BTOASTKindRow;
+
+struct BTOASTKindRow {
+	SKDString text;
+	SKDUint8  cls;
+	SKDUint8  subjects;
+	SKDUint8  items;
+};
+
+SKD_API extern const BTOASTKindRow BTO_AST_KINDS[];
 
 static const SKDUint8 BTO_AST_SIZES[] = {
 	sizeof(BTOASTNode), sizeof(BTOASTLiteral), sizeof(BTOASTStmt), sizeof(BTOASTExpr),
@@ -101,7 +159,7 @@ SKD_INLINE BTOTokenKind bto_ast_operator(const BTOASTNode* node) {
 }
 
 SKD_INLINE BTOASTNode** bto_ast_slots(const BTOASTNode* node) {
-	return (BTOASTNode**)((SKDUint8*)node + BTO_AST_SIZES[BTO_AST_CLASSES[node->kind]]);
+	return (BTOASTNode**)((SKDUint8*)node + BTO_AST_SIZES[BTO_AST_KINDS[node->kind].cls]);
 }
 
 SKD_INLINE BTOASTNode* bto_ast_child(const BTOASTNode* node, SKDLength index) {
@@ -112,28 +170,37 @@ SKD_INLINE BTOASTNodes bto_ast_children(const BTOASTNode* node) {
 	return skd_agg(BTOASTNodes){ bto_ast_slots(node), node->count };
 }
 
+SKD_INLINE SKDBool bto_ast_is_poison(const BTOASTNode* node) {
+	return node->kind >= BTO_AST_POISON_TYPE && node->kind <= BTO_AST_POISON_DECL;
+}
+
 SKD_INLINE BTOASTLiteral* bto_ast_literal(const BTOASTNode* node) {
+	SKD_ASSERT(BTO_AST_KINDS[node->kind].cls == BTO_AST_CLASS_LITERAL);
 	return (BTOASTLiteral*)node;
 }
 
 SKD_INLINE BTOASTStmt* bto_ast_stmt(const BTOASTNode* node) {
+	SKD_ASSERT(BTO_AST_KINDS[node->kind].cls == BTO_AST_CLASS_STMT);
 	return (BTOASTStmt*)node;
 }
 
 SKD_INLINE BTOASTExpr* bto_ast_expr(const BTOASTNode* node) {
+	SKD_ASSERT(BTO_AST_KINDS[node->kind].cls >= BTO_AST_CLASS_EXPR);
 	return (BTOASTExpr*)node;
 }
 
 SKD_INLINE BTOASTRef* bto_ast_ref(const BTOASTNode* node) {
+	SKD_ASSERT(BTO_AST_KINDS[node->kind].cls >= BTO_AST_CLASS_REF);
 	return (BTOASTRef*)node;
 }
 
 SKD_INLINE BTOASTDecl* bto_ast_decl(const BTOASTNode* node) {
+	SKD_ASSERT(BTO_AST_KINDS[node->kind].cls == BTO_AST_CLASS_DECL);
 	return (BTOASTDecl*)node;
 }
 
 SKD_INLINE SKDString bto_ast_text(const BTOASTNode* node) {
-	const SKDUint8 cls = BTO_AST_CLASSES[node->kind];
+	const SKDUint8 cls = BTO_AST_KINDS[node->kind].cls;
 	const SKDString none = { SKD_NULLPTR, 0 };
 	return cls >= BTO_AST_CLASS_REF
 		? bto_ast_ref(node)->name
@@ -142,11 +209,13 @@ SKD_INLINE SKDString bto_ast_text(const BTOASTNode* node) {
 
 SKD_INLINE SKDString bto_ast_doc(const BTOASTNode* node) {
 	const SKDString none = { SKD_NULLPTR, 0 };
-	return BTO_AST_CLASSES[node->kind] == BTO_AST_CLASS_DECL ? bto_ast_decl(node)->doc : none;
+	return BTO_AST_KINDS[node->kind].cls == BTO_AST_CLASS_DECL ? bto_ast_decl(node)->doc : none;
 }
 
 SKD_INLINE BTOASTNode* bto_ast_type(const BTOASTNode* node) {
-	return BTO_AST_CLASSES[node->kind] >= BTO_AST_CLASS_EXPR ? bto_ast_expr(node)->type : SKD_NULLPTR;
+	return BTO_AST_KINDS[node->kind].cls >= BTO_AST_CLASS_EXPR
+		? bto_ast_expr(node)->type
+		: SKD_NULLPTR;
 }
 
 SKD_INLINE SKDBool bto_ast_method(const BTOASTNode* fn) {
@@ -187,11 +256,68 @@ SKD_INLINE SKDBool bto_ast_templated(const BTOASTNode* fn) {
 }
 
 SKD_INLINE SKDLength bto_ast_count_parts(const BTOASTNode* item) {
-	return item->kind == BTO_AST_SPREAD && item->resolved ? skd_type_length(item->resolved) : 1;
+	if (item->kind == BTO_AST_KEY_VALUE) {
+		return bto_ast_ref(item)->index;
+	}
+	return item->kind == BTO_AST_SPREAD ? skd_type_length(item->resolved) : 1;
 }
 
 SKD_INLINE const SKDType* bto_ast_part_type(const BTOASTNode* item, SKDLength part) {
+	if (item->kind == BTO_AST_KEY_VALUE) {
+		return bto_ast_child(item, 1)->resolved;
+	}
 	return item->kind == BTO_AST_SPREAD ? skd_type_member(item->resolved, part) : item->resolved;
+}
+
+SKD_INLINE const SKDUint64* bto_ast_part_values(const BTOASTPart* part) {
+	return part->item->constant
+		? skd_slice_data(part->item->constant->values) + part->offset
+		: SKD_NULLPTR;
+}
+
+SKD_INLINE SKDArg bto_ast_part_arg(const BTOASTPart* part) {
+	const SKDType* const type = bto_ast_part_type(part->item, part->part);
+	const SKDUint64* const values = bto_ast_part_values(part);
+	return skd_arg_value(type, values, values ? skd_const_count(type) : 0);
+}
+
+SKD_INLINE SKDConst bto_ast_part_const(const BTOASTPart* part) {
+	const SKDType* const type = bto_ast_part_type(part->item, part->part);
+	SKDUint64* const values = skd_slice_data(part->item->constant->values) + part->offset;
+	const SKDConst value = { type, { values, skd_const_count(type) } };
+	return value;
+}
+
+#define bto_ast_each_part(it, list, first) \
+	(BTOASTPart it = bto_ast_part_first(list, first); it.item; bto_ast_part_next(list, &it))
+#define bto_ast_each_arg(it, call) \
+	(BTOASTPart it = bto_ast_arg_first(call); it.item; bto_ast_part_next(call, &it))
+
+SKD_INLINE SKDBool bto_ast_written_as(const BTOASTNode* node, BTOTokenKind token) {
+	return node->kind == BTO_AST_LITERAL && node->op == token;
+}
+
+SKD_INLINE SKDBool bto_ast_fixed_index(const BTOASTNode* index) {
+	const BTOASTNode* const target = bto_ast_named(index);
+	if (bto_ast_written_as(index, BTO_TOKEN_LIT_INT) || index->kind == BTO_AST_SELECTOR) {
+		return true;
+	}
+	return target && target->kind == BTO_AST_CONST && !bto_ast_per_instance(target);
+}
+
+SKD_INLINE SKDBool bto_ast_is_texel(const BTOASTNode* node) {
+	const SKDType* const image = node->kind == BTO_AST_INDEX
+		? skd_type_nonref(bto_ast_child(node, 0)->resolved)
+		: SKD_NULLPTR;
+	return image && image->kind == SKD_TYPE_KIND_IMAGE && !image->as.image.layered;
+}
+
+SKD_INLINE SKDBool bto_ast_is_sample(const BTOASTNode* node) {
+	const BTOASTNode* const texel = node->kind == BTO_AST_INDEX
+		? bto_ast_child(node, 0)
+		: SKD_NULLPTR;
+	return texel && bto_ast_is_texel(texel)
+	    && skd_type_nonref(bto_ast_child(texel, 0)->resolved)->as.image.multisampled;
 }
 
 SKD_INLINE SKDBool bto_ast_is_placeholder(const BTOASTNode* binding) {
@@ -199,7 +325,8 @@ SKD_INLINE SKDBool bto_ast_is_placeholder(const BTOASTNode* binding) {
 }
 
 SKD_INLINE SKDLength bto_ast_count_pattern(const BTOASTNode* pattern) {
-	return pattern->count - (bto_ast_child(pattern, pattern->count - 1)->kind == BTO_AST_SPREAD);
+	const SKDLength count = pattern->count;
+	return count - (count != 0 && bto_ast_child(pattern, count - 1)->kind == BTO_AST_SPREAD);
 }
 
 SKD_INLINE SKDUint64 bto_ast_bit_width(const BTOASTNode* field) {
@@ -224,12 +351,24 @@ SKD_INLINE SKDBool bto_ast_is_for_in_keys(const BTOASTNode* loop) {
 }
 
 SKD_INLINE BTOASTNodes bto_ast_attrs(const BTOASTNode* node) {
-	const SKDUint8 cls = BTO_AST_CLASSES[node->kind];
+	const SKDUint8 cls = BTO_AST_KINDS[node->kind].cls;
 	const BTOASTNode* const attrs = cls == BTO_AST_CLASS_DECL
 		? bto_ast_decl(node)->attrs
 		: (cls == BTO_AST_CLASS_STMT ? bto_ast_stmt(node)->attrs : SKD_NULLPTR);
 	const BTOASTNodes none = { SKD_NULLPTR, 0 };
 	return attrs ? bto_ast_children(attrs) : none;
+}
+
+SKD_INLINE SKDIRBind bto_ast_bind(const BTOASTNode* field) {
+	return BTO_AST_KINDS[field->kind].cls == BTO_AST_CLASS_DECL
+		? (SKDIRBind)bto_ast_decl(field)->bind
+		: SKD_IR_BIND_NONE;
+}
+
+SKD_INLINE SKDUint8 bto_ast_stage(const BTOASTNode* fn) {
+	return BTO_AST_KINDS[fn->kind].cls == BTO_AST_CLASS_DECL
+		? bto_ast_decl(fn)->stage
+		: (SKDUint8)SKD_IR_STAGE_NONE;
 }
 
 #define BTO_AST_SCOPE(fn)  ((SKDUint8)(bto_ast_ref(fn)->index & 0xffu))
@@ -245,6 +384,7 @@ struct BTOAST {
 	SKDDigest   hash;
 	BTOASTNode* root;
 	BTOASTNodes imported; // nodes made by sema for exports of the imports
+	SKDBool     failed;
 };
 
 struct BTOParser {
@@ -264,15 +404,19 @@ struct BTOParser {
 	SKDLocation                          last;
 };
 
-SKD_API SKDString bto_ast_kind_name(BTOASTKind kind);
-SKD_API const BTOASTNode* bto_ast_attribute(const BTOASTNode* node, SKDString name);
+SKD_API void bto_ast_mark_attrs(BTOASTNode* node);
+SKD_API SKDUint64 bto_ast_literal_value(const BTOASTNode* node, const SKDType* type,
+                                        SKDBool negate);
+SKD_API const BTOASTNode* bto_ast_attr(const BTOASTNode* node, BTOAttr id);
 SKD_API SKDLength bto_ast_count_items(const BTOASTNode* list, SKDLength first);
-SKD_API const BTOASTNode* bto_ast_find_item(const BTOASTNode* list, SKDLength first,
-                                            SKDLength index, SKDLength* part);
-SKD_API const SKDUint64* bto_ast_part_values(const BTOASTNode* item, SKDLength part);
-SKD_API SKDBool bto_ast_find_arg_value(const BTOASTNode* list, SKDLength first, SKDLength index,
+SKD_API BTOASTPart bto_ast_part_first(const BTOASTNode* list, SKDLength first);
+SKD_API BTOASTPart bto_ast_arg_first(const BTOASTNode* call);
+SKD_API void bto_ast_part_next(const BTOASTNode* list, BTOASTPart* part);
+SKD_API BTOASTPart bto_ast_find_part(const BTOASTNode* list, SKDLength first, SKDLength slot);
+SKD_API BTOASTPart bto_ast_find_arg(const BTOASTNode* call, SKDLength slot);
+SKD_API SKDBool bto_ast_find_arg_value(const BTOASTNode* list, SKDLength first, SKDLength slot,
                                        const BTOASTNode** from, SKDUint64* value);
-SKD_API SKDUint8 bto_ast_stage(const BTOASTNode* fn);
+
 SKD_API SKDUint8 bto_ast_math(const BTOASTNode* node, SKDUint8 otherwise);
 SKD_API BTOASTNode* bto_ast_body(const BTOASTNode* fn);
 SKD_API BTOASTNode* bto_ast_with(const BTOASTNode* fn);
@@ -287,15 +431,14 @@ SKD_API const BTOASTNode* bto_ast_chosen(const BTOASTNode* node);
 SKD_API SKDBool bto_ast_has_const_params(const BTOASTNode* fn);
 SKD_API SKDUint8 bto_ast_scope(const BTOASTNode* node);
 SKD_API SKDBool bto_ast_endless(const BTOASTNode* loop);
-SKD_API SKDBool bto_ast_declared(const BTOASTNode* node, SKDString space);
+SKD_API SKDBool bto_ast_declared(const BTOASTNode* node, SKDSpace space);
 
 SKD_INLINE SKDBool bto_ast_primitive(const BTOASTNode* fn) {
-	return bto_ast_attribute(fn, SKD_STRING("opcode"))
-	    || bto_ast_attribute(fn, SKD_STRING("intrinsic"));
+	return bto_ast_attr(fn, BTO_ATTR_OPCODE) || bto_ast_attr(fn, BTO_ATTR_INTRINSIC);
 }
 
 SKD_INLINE SKDUint32 bto_ast_opcode(const BTOASTNode* fn) {
-	return fn->constant && bto_ast_attribute(fn, SKD_STRING("opcode"))
+	return fn->constant && bto_ast_attr(fn, BTO_ATTR_OPCODE)
 		? (SKDUint32)*skd_slice_data(fn->constant->values)
 		: 0;
 }
@@ -322,7 +465,6 @@ SKD_API SKDDiagnostic bto_ast_diagnostic(const BTOAST* ast, SKDStatus status, SK
 SKDDiagnostic bto_ast_locate(const void* udata, SKDLocation at);
 SKD_API SKDDiagnostic bto_ast_attach(const BTOAST* ast, SKDStatus status, SKDLocation loc,
                                      SKDDiagnosticKind kind);
-SKD_API SKDBool bto_ast_poisoned(const BTOASTNode* node);
 SKD_API SKDBool bto_parse_is(BTOTokenKind kind, BTOTokenFlag flag);
 SKD_API const BTOASTNode* bto_ast_find(const BTOASTNode* node, SKDLocation offset);
 

@@ -8,6 +8,7 @@
 #include "tab/lower_group.inl"
 void skd_gen_spirv_environment(const SKDGenOptions* options, SKDGenEnvironment* environment);
 void skd_gen_air_environment(const SKDGenOptions* options, SKDGenEnvironment* environment);
+void skd_gen_dxil_environment(const SKDGenOptions* options, SKDGenEnvironment* environment);
 
 SKDStatus skd_gen_glsl(SKDGenerator base);
 SKDStatus skd_gen_spirv(SKDGenerator base);
@@ -89,8 +90,8 @@ struct SKDGenWalk {
 	 | SKD_LOWER(ATOMICSTORE, w) | SKD_LOWER(ATOMICSUB, w) | SKD_LOWER(SIMDROTATE, w) \
 	 | SKD_LOWER(SIMDSHUFFLES, w) | SKD_LOWER(SIMDBALLOTS, w) | SKD_LOWER(SIMDCOUNTS, w) \
 	 | SKD_LOWER(SIMDPREFIX, w) | SKD_LOWER(SIMDLOGICAL, w) | SKD_LOWER(SIMDCLUSTERS, w) \
-	 | SKD_LOWER(SIMDSCANS, w) | SKD_LOWER(SIMDMASKS, w) | SKD_LOWER(POINTCOORD, w) \
-	 | SKD_LOWERS_GEOMETRY(w) | SKD_LOWERS_NOT_AIR(w))
+	 | SKD_LOWER(SIMDSCANS, w) | SKD_LOWER(SIMDMASKS, w) | SKD_LOWER(SIMDGROUPS, w) \
+	 | SKD_LOWER(POINTCOORD, w) | SKD_LOWERS_GEOMETRY(w) | SKD_LOWERS_NOT_AIR(w))
 #define SKD_GEN_LOWER_VM(w) \
 	(SKD_LOWER(POWI, w) | SKD_LOWER(RANGES, w) | SKD_LOWER(LENGTH, w) | SKD_LOWER(NORMALIZE, w) \
 	 | SKD_LOWER(CROSS, w) | SKD_LOWER(SMOOTHSTEP, w) | SKD_LOWER(REFLECT, w) | SKD_LOWER(MIX, w) \
@@ -99,7 +100,7 @@ struct SKDGenWalk {
 	 | SKD_LOWER(MUL24, w) | SKD_LOWER(NORMS, w) | SKD_LOWER(PACKS, w) | SKD_LOWER(SNORMS, w) \
 	 | SKD_LOWER(PACK8, w) | SKD_LOWER(HALF, w) | SKD_LOWER(HALFBITS, w) | SKD_LOWER(DOTS, w) \
 	 | SKD_LOWER(HALFDOT, w) | SKD_LOWER(MSAD, w) | SKD_LOWER(ZEROSIZE, w) | SKD_LOWER(NURI, w) \
-	 | SKD_LOWERS_GEOMETRY(w))
+	 | SKD_LOWER(WIDTHS, w) | SKD_LOWERS_GEOMETRY(w))
 #define SKD_GEN_ES_MISSING(w) SKD_LOWER(FINENESS, w)
 #define SKD_GEN_ES_NATIVE(w)  SKD_LOWER(BASEINSTANCE, w)
 
@@ -110,9 +111,17 @@ enum SKDGenGroupIndex {
 };
 
 static const SKDUint8 SKD_GEN_GROUP_OF[] = {
-#define SKD(name, group) SKD_GEN_GROUP_##group,
+#define SKD(name, group, implicit) SKD_GEN_GROUP_##group,
 #include "tab/lower_pass.inl"
 };
+
+enum {
+	SKD_GEN_IMPLICIT = 0
+#define SKD(name, group, implicit) + (implicit)
+#include "tab/lower_pass.inl"
+};
+
+SKD_STATIC_ASSERT(SKD_GEN_IMPLICIT <= SKD_IR_IMPLICIT, lowerings_fit_the_implicit_parameters);
 
 static const SKDGenGroup SKD_GEN_GROUPS[] = {
 #define SKD(name, text, run) { SKD_STRING_INIT(text), run },
@@ -144,7 +153,10 @@ static const SKDGenTarget SKD_GEN_TARGETS[] = {
 		SKD_STRING_INIT("AIR"), skd_gen_air, SKD_LOWER_FLAGS(SKD_GEN_LOWER_AIR),
 		skd_gen_air_environment
 	},
-	{ SKD_STRING_INIT("DXIL"), skd_gen_dxil, SKD_LOWER_FLAGS(SKD_GEN_LOWER_DXIL), SKD_NULLPTR },
+	{
+		SKD_STRING_INIT("DXIL"), skd_gen_dxil, SKD_LOWER_FLAGS(SKD_GEN_LOWER_DXIL),
+		skd_gen_dxil_environment
+	},
 	{ SKD_STRING_INIT("VM"), skd_gen_vm, SKD_LOWER_FLAGS(SKD_GEN_LOWER_VM), SKD_NULLPTR }
 };
 
@@ -239,6 +251,18 @@ void skd_gen_check_scope(const SKDGenerator* generator, SKDUint32 scope, SKDStat
 	}
 }
 
+SKDBool skd_gen_is_constant(const SKDIRInst* inst, const SKDBool* constants) {
+	if (skd_ir_opcode(inst) != SKD_IR_CONSTRUCT) {
+		return false;
+	}
+	for skd_slice_enumerate(i, skd_ir_operands(inst)) {
+		if (!skd_ir_is_literal_at(inst, i) && !constants[skd_ir_index(inst, i)]) {
+			return false;
+		}
+	}
+	return true;
+}
+
 void skd_gen_check(SKDGenerator* generator, const SKDIRFunction* fn) {
 	SKDContext* const ctx = generator->ctx;
 	const SKDTypes params = skd_type_params(fn->symbol.type);
@@ -247,7 +271,7 @@ void skd_gen_check(SKDGenerator* generator, const SKDIRFunction* fn) {
 			"'{}' is imported and cannot be called until the module that exports it is linked",
 			fn->symbol.name);
 	}
-	const SKDIRGlobal* const unset = skd_ir_find_unset(generator->module, fn);
+	const SKDIRGlobal* const unset = skd_ir_find_unset(generator->module, fn, ctx);
 	if (unset) {
 		skd_fail(ctx, SKD_STATUS_GEN, "'{}' has no value until the IR is instantiated with it",
 			unset->symbol.name);
@@ -319,17 +343,15 @@ SKDString skd_gen_layout_name(SKDLayoutRule rule) {
 	return SKD_GEN_LAYOUTS[rule];
 }
 
-SKDLayoutRule skd_gen_check_gl_buffer(SKDGenerator* generator, const SKDIRGlobal* global) {
+SKDLayoutRule skd_gen_check_gl_buffer(SKDGenerator* generator, SKDIRBind bind, const SKDType* type)
+{
 	SKDContext* const ctx = generator->ctx;
-	const SKDType* const type = global->symbol.type;
 	const SKDLayoutRule rule = skd_gen_buffer_layout(type);
 	const SKDString layout = SKD_GEN_LAYOUTS[rule];
-	SKDString kind = SKD_STRING("storage");
-	SKDBool supported = rule != SKD_LAYOUT_SCALAR;
-	if (global->binding.kind == SKD_IR_BIND_CONSTANT) {
-		kind = SKD_STRING("constant");
-		supported = rule == SKD_LAYOUT_STD140;
-	}
+	const SKDString kind = skd_ir_bind_row(bind)->name;
+	const SKDBool supported = bind == SKD_IR_BIND_STORAGE
+		? rule != SKD_LAYOUT_SCALAR
+		: rule == SKD_LAYOUT_STD140;
 	if (!supported) {
 		skd_fail(ctx, SKD_STATUS_GEN, "OpenGL has no {} {} buffer for '{}'", layout, kind, type);
 	}

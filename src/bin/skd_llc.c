@@ -1,5 +1,4 @@
 #include "skd_host.h"
-#include "skd_ir_verify.h"
 #include "skd_gen.h"
 #include "skd_eval.h"
 #include "skd_math.h"
@@ -9,7 +8,8 @@ typedef struct FeatureField FeatureField;
 
 struct Target {
 	SKDString name;
-	SKDString extension; // of the default output, or empty for no output
+	SKDString extension;   // of the default output, or empty for no output
+	SKDBool   environment; // whether --env is accepted
 };
 
 struct FeatureField {
@@ -21,13 +21,13 @@ struct FeatureField {
 typedef SKDArray(FeatureField, HOST_LIMIT) FeatureFields;
 
 static const Target TARGETS[] = {
-	{ SKD_STRING_INIT("glsl"),  SKD_STRING_INIT(".glsl")     },
-	{ SKD_STRING_INIT("bto"),   SKD_STRING_INIT(".c")        },
-	{ SKD_STRING_INIT("spirv"), SKD_STRING_INIT(".spv")      },
-	{ SKD_STRING_INIT("air"),   SKD_STRING_INIT(".metallib") },
-	{ SKD_STRING_INIT("dxil"),  SKD_STRING_INIT(".dxil")     },
-	{ SKD_STRING_INIT("vm"),    SKD_STRING_INIT(".vm")       },
-	{ SKD_STRING_INIT("null"),  SKD_STRING_INIT("")          }
+	{ SKD_STRING_INIT("glsl"),  SKD_STRING_INIT(".glsl"),     false },
+	{ SKD_STRING_INIT("bto"),   SKD_STRING_INIT(".c"),        false },
+	{ SKD_STRING_INIT("spirv"), SKD_STRING_INIT(".spv"),      true  },
+	{ SKD_STRING_INIT("air"),   SKD_STRING_INIT(".metallib"), true  },
+	{ SKD_STRING_INIT("dxil"),  SKD_STRING_INIT(".dxil"),     true  },
+	{ SKD_STRING_INIT("vm"),    SKD_STRING_INIT(".vm"),       false },
+	{ SKD_STRING_INIT("null"),  SKD_STRING_INIT(""),          false }
 };
 
 static void option_print(SKDString name) {
@@ -139,22 +139,16 @@ static SKDBool value_parse(const SKDType* type, SKDString text, SKDUint64* lane)
 		*lane = id < n_names ? (SKDUint64)skd_slice_addr(type->as.enumeration.enums, id)->value : 0;
 		return id < n_names;
 	} else if (type->kind == SKD_TYPE_KIND_DOMAIN && real) {
-		magnitude = skd_const_parse(digits, underlying);
+		const SKDBool parsed = skd_const_parse(digits, SKD_CONST_RADIX_ANY, underlying, &magnitude);
 		*lane = negative ? magnitude ^ 1ull << SKD_F32_SIGN : magnitude;
-		return true;
+		return parsed;
 	} else if (type->kind == SKD_TYPE_KIND_DOMAIN) {
-		const SKDBool parsed = skd_const_parse_integer(digits, &magnitude);
+		const SKDBool parsed = skd_const_parse_integer(digits, SKD_CONST_RADIX_ANY, &magnitude);
 		*lane = negative ? 0 - magnitude : magnitude;
 		return parsed;
 	}
 	*lane = skd_string_equal(text, SKD_STRING("true"));
 	return *lane || skd_string_equal(text, SKD_STRING("false"));
-}
-
-static SKDDiagnostic location_bare(const void* udata, SKDLocation at) {
-	(void)udata;
-	(void)at;
-	return skd_diagnostic_bare(SKD_STATUS_INVALID);
 }
 
 static const FeatureField* field_find(const FeatureFields* fields, SKDString feature,
@@ -190,6 +184,15 @@ static const SKDType* feature_type(SKDIRModule* module, SKDContext* ctx, SKDStri
 	return SKD_NULLPTR;
 }
 
+static SKDBool feature_has(const SKDType* type, SKDString name) {
+	for (SKDLength n = skd_slice_length(skd_type_params(type)), i = 0; i < n; i++) {
+		if (skd_string_equal(type->as.structure.names[i], name)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static SKDStatus payload_encode(SKDContext* ctx, SKDArena* scratch, const FeatureFields* fields,
                                 const SKDType* type, SKDIRFeature* feature)
 {
@@ -223,28 +226,41 @@ static SKDStatus payload_encode(SKDContext* ctx, SKDArena* scratch, const Featur
 static SKDStatus features_instantiate(SKDContext* ctx, SKDIRModule* module,
                                       const FeatureFields* fields)
 {
+	const SKDDiagnostic diag = skd_diagnostic_bare(SKD_STATUS_INVALID);
 	SKDArena* const scratch = skd_acquire_scratch(ctx);
 	const SKDEvalOptions eval = skd_eval_default_options();
 	SKDArray(SKDIRFeature, HOST_LIMIT) list;
 	SKDIRFeatures features;
-	SKDStatus status = SKD_STATUS_OK;
+	SKDStatus status = SKD_STATUS_INVALID;
 	skd_array_init(list);
+	for skd_array_each(const FeatureField, field, *fields) {
+		const SKDType* const type = feature_type(module, ctx, field->feature);
+		if (!type) {
+			skd_report(ctx, diag, "undeclared feature '{}'", field->feature);
+			goto cleanup;
+		} else if (!feature_has(type, field->field)) {
+			skd_report(ctx, diag, "'{}' has no field '{}'", field->feature, field->field);
+			goto cleanup;
+		} else if (field_find(fields, field->feature, field->field) != field) {
+			skd_report(ctx, diag, "'{}.{}' already supplied a value", field->feature, field->field);
+			goto cleanup;
+		}
+	}
 	for skd_array_enumerate(i, *fields) {
 		SKDIRFeature feature = { skd_array_load(*fields, i).feature, { SKD_NULLPTR, 0 } };
 		if (feature_repeats(fields, i)) {
 			continue;
 		}
 		const SKDType* const type = feature_type(module, ctx, feature.name);
-		status = type ? payload_encode(ctx, scratch, fields, type, &feature) : status;
+		status = payload_encode(ctx, scratch, fields, type, &feature);
 		if (status != SKD_STATUS_OK) {
 			goto cleanup;
 		}
 		skd_array_push(list, feature);
 	}
 	features = skd_agg(SKDIRFeatures){ skd_array_begin(list), skd_array_length(list) };
-	if (!skd_ir_instantiate(module, features, &eval, ctx, location_bare, SKD_NULLPTR)) {
-		status = SKD_STATUS_INVALID;
-	}
+	status = skd_ir_instantiate(module, features, &eval, ctx, skd_diagnostic_locate_none,
+		SKD_NULLPTR);
 cleanup:
 	skd_release_scratch(ctx, scratch);
 	return status;
@@ -261,9 +277,7 @@ static const Target* target_find(SKDString name) {
 
 int main(int argc, char** argv) {
 	Host host;
-	SKDString path = skd_string_make(SKD_NULLPTR, 0);
-	SKDString output = path;
-	SKDString derived = path;
+	SKDString derived = skd_string_make(SKD_NULLPTR, 0);
 	SKDGenOptions options = skd_gen_default_options();
 	const Target* target = &TARGETS[0];
 	FeatureFields fields;
@@ -273,9 +287,7 @@ int main(int argc, char** argv) {
 		const SKDString arg = host_string(argv[i]);
 		const SKDString value = skd_string_drop(arg, skd_string_index(arg, '=') + 1);
 		const SKDUint8 minor = skd_string_at(arg, 10);
-		if (skd_string_equal(arg, SKD_STRING("-o")) && i + 1 < argc && !skd_slice_data(output)) {
-			output = host_string(argv[++i]);
-		} else if (skd_string_begins(arg, SKD_STRING("--target="))) {
+		if (skd_string_begins(arg, SKD_STRING("--target="))) {
 			if (!(target = target_find(value))) {
 				skd_fmt(host_stderr(), "{}: no such target\n", value);
 				return 2;
@@ -305,26 +317,21 @@ int main(int argc, char** argv) {
 		        && minor >= '0' && minor <= '6')
 		{
 			options.version = 100 + (SKDUint32)(minor - '0') * 10;
-		} else if (host_parse_profile(&host, arg)) {
-			continue;
-		} else if ((skd_string_at(arg, 0) == '-' && skd_string_length(arg) > 1)
-		        || skd_slice_data(path))
-		{
+		} else if (!host_parse_argument(&host, argc, argv, &i, 1)) {
 			return usage();
-		} else {
-			path = arg;
 		}
 	}
+	const SKDString path = host.paths[0];
+	SKDString output = host.output;
 	const SKDBool spirv = skd_string_equal(target->name, SKD_STRING("spirv"));
-	const SKDBool air = skd_string_equal(target->name, SKD_STRING("air"));
 	const SKDBool glsl = skd_string_equal(target->name, SKD_STRING("glsl"));
 	if (!skd_slice_data(path)) {
 		return usage();
 	} else if (!spirv && options.version != 0) {
 		skd_stream_print(host_stderr(), SKD_STRING("--spirv is only for the spirv target\n"));
 		return 2;
-	} else if (!spirv && !air && skd_string_length(options.environment) != 0) {
-		skd_stream_print(host_stderr(), SKD_STRING("--env is only for the spirv and air targets\n"));
+	} else if (!target->environment && skd_string_length(options.environment) != 0) {
+		skd_fmt(host_stderr(), "--env is not an option for the {} target\n", target->name);
 		return 2;
 	} else if (options.es && !glsl) {
 		skd_stream_print(host_stderr(), SKD_STRING("--es is only for the glsl target\n"));
@@ -343,11 +350,8 @@ int main(int argc, char** argv) {
 	SKDIRModule module;
 	SKDBufferStream code;
 	SKDString bytes;
-	HostOutput out;
+	SKDFileStream out;
 	SKDStatus status = bytecode_read(&host, path, &module);
-	if (status == SKD_STATUS_OK) {
-		status = skd_ir_verify(&module, &host.context);
-	}
 	if (status == SKD_STATUS_OK && skd_array_length(fields) != 0) {
 		status = features_instantiate(&host.context, &module, &fields);
 	}
@@ -363,12 +367,11 @@ int main(int argc, char** argv) {
 	if (status == SKD_STATUS_OK && skd_slice_data(output)
 	 && (status = host_open(&host, output, &out)) == SKD_STATUS_OK)
 	{
-		skd_stream_write(out.stream, skd_slice_data(bytes), skd_string_length(bytes));
+		skd_stream_write(&out.stream, skd_slice_data(bytes), skd_string_length(bytes));
 		status = host_close(&host, output, &out);
 	}
 	skd_buffer_stream_fini(&code);
 	skd_ir_module_fini(&module);
-	host_free_output_name(derived);
-	host_fini(&host);
-	return status == SKD_STATUS_OK ? 0 : 1;
+	host_free_string(derived);
+	return host_exit(&host, status);
 }

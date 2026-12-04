@@ -25,6 +25,7 @@ typedef struct MainDevice  MainDevice;
 typedef struct MainConfigs MainConfigs;
 typedef struct MainView    MainView;
 typedef struct MainSamples MainSamples;
+typedef struct MainReach   MainReach;
 
 enum MainMode { MAIN_COMPILE, MAIN_VERIFY, MAIN_EXECUTE, MAIN_GRAPHICS, MAIN_COMPUTE, MAIN_MODES };
 
@@ -69,6 +70,13 @@ struct MainDevice {
 struct MainSamples {
 	const SKDIRFunction* fn;
 	SKDUint8*            samples;
+};
+
+struct MainReach {
+	SKDIRModule* module;
+	SKDContext*  ctx;
+	SKDBitset    functions;
+	SKDBitset    globals;
 };
 
 struct MainConfigs {
@@ -120,11 +128,6 @@ static const SKDString MAIN_TAKES[] = {
 		"2D storage images of u32, and float textures")
 };
 
-static const SKDString MAIN_BIND_NAMES[] = {
-#define SKD(name, text, ...) SKD_STRING_INIT(text),
-#include <tab/ir_bind.inl>
-};
-
 static int main_usage(void) {
 	skd_stream_print(host_stdout(), SKD_STRING("usage: bento-test MODE [API...] ITEM... [OPTION...]\n"
 		"  --compile FILE...\n"
@@ -146,7 +149,7 @@ static SKDBool main_flag(const char* arg) {
 }
 
 static SKDLength main_language(const char* arg) {
-	return skd_string_search(MAIN_LANGUAGES, RHI_LANGUAGE_COUNT, host_string(arg));
+	return skd_string_search(MAIN_LANGUAGES, RHI_LANGUAGE_COUNT, sizeof(SKDString), host_string(arg));
 }
 
 static SKDBool main_selects(const char* arg) {
@@ -155,7 +158,7 @@ static SKDBool main_selects(const char* arg) {
 
 static int main_skip(int argc, char** argv, int at) {
 	const SKDString arg = host_string(argv[at]);
-	const SKDLength mode = skd_string_search(MAIN_MODE_NAMES, MAIN_MODES, arg);
+	const SKDLength mode = skd_string_search(MAIN_MODE_NAMES, MAIN_MODES, sizeof(SKDString), arg);
 	if (mode == MAIN_GRAPHICS || mode == MAIN_COMPUTE) {
 		for (at++; at < argc && main_selects(argv[at]); at++) {
 		}
@@ -179,33 +182,15 @@ static void main_values(int argc, char** argv, int at, MainValues* values) {
 	values->count = (SKDLength)(main_skip(argc, argv, at) - at - 1);
 }
 
-static SKDBool main_digits(SKDString text, SKDLength* at) {
-	const SKDLength from = *at;
-	for (; *at < skd_string_length(text) && skd_char_is_digit(skd_slice_load(text, *at)); (*at)++) {
-	}
-	return *at != from;
-}
-
 static SKDBool main_number(SKDString text, SKDFloat32* value) {
 	const SKDType f32 = skd_type_scalar(SKD_SCALAR_KIND_FLOAT, 32);
 	const SKDBool negative = skd_string_at(text, 0) == '-';
 	const SKDString digits = skd_string_drop(text, negative ? 1 : 0);
-	SKDLength at = 0;
-	if (!main_digits(digits, &at)) {
-		return false;
-	} else if (skd_string_at(digits, at) == '.') {
-		at++;
-		main_digits(digits, &at);
-	}
-	if (skd_string_at(digits, at) == 'e' || skd_string_at(digits, at) == 'E') {
-		at += 1 + (skd_string_at(digits, at + 1) == '-' || skd_string_at(digits, at + 1) == '+');
-		if (!main_digits(digits, &at)) {
-			return false;
-		}
-	}
-	const SKDFloat32 magnitude = skd_f32_from_bits((SKDUint32)skd_const_parse(digits, &f32));
+	SKDUint64 bits = 0;
+	const SKDBool parsed = skd_const_parse(digits, 10, &f32, &bits);
+	const SKDFloat32 magnitude = skd_f32_from_bits((SKDUint32)bits);
 	*value = negative ? -magnitude : magnitude;
-	return at == skd_string_length(digits);
+	return parsed;
 }
 
 static SKDBool main_numbers(const MainValues* values) {
@@ -224,7 +209,7 @@ static SKDBool main_parse(int argc, char** argv, MainOptions* options) {
 	options->std = SKD_STRING("../std/std.bento");
 	for (int at = 1; at < argc; at = main_skip(argc, argv, at)) {
 		const SKDString arg = host_string(argv[at]);
-		const SKDLength mode = skd_string_search(MAIN_MODE_NAMES, MAIN_MODES, arg);
+		const SKDLength mode = skd_string_search(MAIN_MODE_NAMES, MAIN_MODES, sizeof(SKDString), arg);
 		if (!main_flag(argv[at])) {
 			options->items++;
 		} else if (mode != MAIN_MODES && options->mode == MAIN_MODES) {
@@ -244,8 +229,9 @@ static SKDBool main_parse(int argc, char** argv, MainOptions* options) {
 		} else if (skd_string_equal(arg, SKD_STRING("--std")) && at + 1 < argc) {
 			options->std = host_string(argv[at + 1]);
 		} else if (skd_string_equal(arg, SKD_STRING("--first")) && at + 1 < argc) {
+			const SKDString text = host_string(argv[at + 1]);
 			SKDUint64 first = 0;
-			if (!skd_const_parse_integer(host_string(argv[at + 1]), &first) || first > 1024) {
+			if (!skd_const_parse_integer(text, SKD_CONST_RADIX_ANY, &first) || first > 1024) {
 				return false;
 			}
 			options->first = (SKDUint32)first;
@@ -308,44 +294,54 @@ static SKDBool main_mark_sample(void* udata, SKDIRInst* inst) {
 	return true;
 }
 
-static void main_mark_samples(const SKDIRModule* module, const SKDUint8* reached, SKDUint8* samples)
-{
+static void main_mark_samples(const MainReach* reach, SKDUint8* samples) {
 	MainSamples visit = { SKD_NULLPTR, samples };
-	for skd_slice_enumerate(i, module->functions) {
-		visit.fn = skd_slice_load(module->functions, i);
-		if (reached[i]) {
+	for skd_slice_enumerate(i, reach->module->functions) {
+		visit.fn = skd_slice_load(reach->module->functions, i);
+		if (skd_bitset_test(&reach->functions, i)) {
 			skd_ir_visit(visit.fn, skd_ir_body(visit.fn), main_mark_sample, &visit);
 		}
 	}
 }
 
-static const SKDUint8* main_reach(Suite* suite, const SKDIRModule* module, const SKDIRFunction* fn)
+static void main_reach_execute(void* udata) {
+	MainReach* const reach = (MainReach*)udata;
+	skd_ir_reach(reach->module, &reach->functions, &reach->globals, reach->ctx);
+}
+
+static SKDBool main_reach(Suite* suite, SKDIRModule* module, const SKDIRFunction* fn,
+                          MainReach* reach)
 {
-	const SKDLength count = skd_slice_length(module->functions) + skd_slice_length(module->globals);
-	SKDUint8* const marks =
-		(SKDUint8*)skd_alloc(SKD_NULLPTR, &suite->arena.allocator, count + 1, 1, true);
-	const SKDLength size = sizeof(SKDUint32) * (skd_slice_length(module->functions) + 1);
-	SKDUint32* const stack = (SKDUint32*)skd_arena_alloc(&suite->arena, size, SKD_ALIGNOF(SKDUint32));
-	if (marks && stack) {
-		skd_ir_reach(module, fn, marks, stack);
+	const SKDAllocator* const allocator = &suite->arena.allocator;
+	const SKDIRFunctions functions = module->functions;
+	reach->module = module;
+	reach->ctx = &suite->host.context;
+	if (!skd_bitset_init(SKD_NULLPTR, &reach->functions, allocator, skd_slice_length(functions))
+	 || !skd_bitset_init(SKD_NULLPTR, &reach->globals, allocator, skd_slice_length(module->globals)))
+	{
+		return false;
 	}
-	return marks;
+	for skd_slice_enumerate(i, functions) {
+		if (skd_slice_load(functions, i) == fn) {
+			skd_bitset_mark(&reach->functions, i);
+		}
+	}
+	return skd_context_execute(reach->ctx, main_reach_execute, reach) == SKD_STATUS_OK;
 }
 
 static SKDBool main_reflect(Suite* suite, MainShaders* shaders, const SKDIRFunction* fn,
                             enum MainUse use)
 {
-	const SKDIRModule* const module = shaders->module;
+	SKDIRModule* const module = shaders->module;
 	const SKDIRBindCounts counts = skd_ir_bind_counts(module);
-	const SKDUint8* const marks = main_reach(suite, module, fn);
-	const SKDUint8* const reached = marks ? marks + skd_slice_length(module->functions) : marks;
 	const SKDLength globals = skd_slice_length(module->globals);
 	SKDUint8* const samples =
 		(SKDUint8*)skd_alloc(SKD_NULLPTR, &suite->arena.allocator, globals + 1, 1, true);
-	if (!marks || !samples) {
+	MainReach reach;
+	if (!samples || !main_reach(suite, module, fn, &reach)) {
 		return false;
 	}
-	main_mark_samples(module, marks, samples);
+	main_mark_samples(&reach, samples);
 	for (SKDLength n = globals, i = 0; i < n; i++) {
 		const SKDIRGlobal* const global = skd_slice_load(module->globals, i);
 		const SKDIRBinding binding = global->binding;
@@ -390,12 +386,12 @@ static SKDBool main_reflect(Suite* suite, MainShaders* shaders, const SKDIRFunct
 			binding.number, (SKDUint32)skd_ir_bind_slot(counts, binding), kind,
 			samples[i] & SKD_IR_SAMPLE_COMPARED ? RHI_FILTER_COMPARE : RHI_FILTER_NEAREST
 		};
-		if (!reached[i] || global->storage != SKD_IR_STORAGE_BOUND) {
+		if (!skd_bitset_test(&reach.globals, i) || global->storage != SKD_IR_STORAGE_BOUND) {
 			continue;
 		} else if (!frame && !floats && !image && !sampled) {
+			const SKDString kind = skd_ir_bind_row((SKDIRBind)binding.kind)->name;
 			return suite_fail(suite, "'{}' binds {}({}) as {}, and the suite binds only {}",
-				fn->symbol.name, MAIN_BIND_NAMES[binding.kind], binding.number, global->symbol.type,
-				MAIN_TAKES[use]);
+				fn->symbol.name, kind, binding.number, global->symbol.type, MAIN_TAKES[use]);
 		} else if (main_has_binding(shaders, bound)) {
 			continue;
 		} else if (shaders->n_bindings == RHI_BINDINGS) {
@@ -988,15 +984,16 @@ static void main_graphics(Suite* suite, const MainOptions* options, SKDString pa
 	SKDBool ok = suite_load(suite, &modules, path) == SKD_STATUS_OK
 	          && main_shaders(suite, &modules.linked, MAIN_RASTER, &raster);
 	raster.first = options->first;
-	const SKDIRModule* const module = &modules.linked;
+	SKDIRModule* const module = &modules.linked;
 	const SKDIRFunction* const entry = ok ? main_entry(module, RHI_STAGE_COMPUTE) : SKD_NULLPTR;
-	const SKDUint8* const marks = entry ? main_reach(suite, module, entry) : SKD_NULLPTR;
-	const SKDUint8* const reached = marks ? marks + skd_slice_length(module->functions) : marks;
+	MainReach reach;
+	const SKDBool reached = entry && main_reach(suite, module, entry, &reach);
 	SKDBool images = false;
 	for (SKDLength n = reached ? skd_slice_length(module->globals) : 0, i = 0; i < n; i++) {
 		const SKDIRGlobal* const global = skd_slice_load(module->globals, i);
-		images = images || (reached[i] && global->storage == SKD_IR_STORAGE_BOUND
-		                 && global->binding.kind == SKD_IR_BIND_IMAGE);
+		images = images
+		      || (skd_bitset_test(&reach.globals, i) && global->storage == SKD_IR_STORAGE_BOUND
+		          && global->binding.kind == SKD_IR_BIND_IMAGE);
 	}
 	if (images) {
 		ok = main_shaders(suite, &modules.linked, MAIN_IMAGE, &image);

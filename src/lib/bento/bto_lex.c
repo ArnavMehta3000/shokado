@@ -1,16 +1,12 @@
 #include "bto_lex.h"
-#include "skd_math.h"
 
 // Token names are indexed by kind.
 //	Keywords span FN up to LPAREN.
 //	Punctuators span LPAREN to the end of the table.
-static const SKDString BTO_LEX_NAMES[] = {
-#define BTO(name, text, ...) SKD_STRING_INIT(text),
-#include "tab/token.inl"
-};
-
-static const SKDOperator BTO_LEX_OPERATORS[] = {
-#define BTO(name, text, precedence, flags, op) SKD_OPERATOR_##op,
+static const BTOTokenRow BTO_LEX_TOKENS[] = {
+#define BTO(name, text, precedence, flags, op) \
+	{ SKD_STRING_INIT(text), SKD_OPERATOR_##op, \
+	  (flags) | (BTO_TOKEN_##name >= BTO_TOKEN_FN ? BTO_TOKEN_FLAG_SYMBOLIC : 0), precedence },
 #include "tab/token.inl"
 };
 
@@ -85,7 +81,7 @@ static BTOTokenKind bto_lex_keyword_(SKDString text, BTOTokenKind a, BTOTokenKin
 {
 	const BTOTokenKind kinds[] = { a, b, c, d };
 	for (SKDLength i = 0; i < SKD_COUNTOF(kinds); i++) {
-		if (skd_string_equal(text, BTO_LEX_NAMES[kinds[i]])) {
+		if (skd_string_equal(text, BTO_LEX_TOKENS[kinds[i]].text)) {
 			return kinds[i];
 		}
 	}
@@ -269,38 +265,8 @@ static SKDBool bto_lex_punctuator(BTOLexer* lexer, BTOToken* token) {
 	}
 }
 
-SKDString bto_token_kind_name(BTOTokenKind kind) {
-	return BTO_LEX_NAMES[kind];
-}
-
-SKDOperator bto_token_operator(BTOTokenKind kind) {
-	return BTO_LEX_OPERATORS[kind];
-}
-
-SKDUint64 bto_lex_literal(BTOTokenKind token, SKDString text, const SKDType* type, SKDBool negate) {
-	const SKDScalarKind kind = skd_type_scalar_of(type).kind;
-	const SKDBool real = token == BTO_TOKEN_LIT_FLOAT;
-	SKDUint64 integer = 0;
-	if (!real && token != BTO_TOKEN_LIT_INT) {
-		return token == BTO_TOKEN_TRUE;
-	} else if (type->kind == SKD_TYPE_KIND_PARAM && skd_const_floating(type)) {
-		const SKDType single = skd_type_scalar(SKD_SCALAR_KIND_FLOAT, 32);
-		const SKDType half = skd_type_scalar(SKD_SCALAR_KIND_FLOAT, 16);
-		const SKDUint64 sign = (SKDUint64)negate << SKD_F32_SIGN;
-		const SKDUint64 s = skd_const_parse(text, &single) ^ sign;
-		const SKDUint64 h = skd_const_parse(text, &half) ^ sign;
-		return skd_const_pack(s, h);
-	} else if (type->kind == SKD_TYPE_KIND_PARAM) {
-		skd_const_parse_integer(text, &integer);
-		return negate ? 0 - integer : integer;
-	} else if (kind == SKD_SCALAR_KIND_FLOAT) {
-		return skd_const_parse(text, type) ^ (SKDUint64)negate << SKD_F32_SIGN;
-	} else if (real) {
-		skd_const_truncate(text, negate, &integer);
-	} else {
-		skd_const_parse_integer(text, &integer);
-	}
-	return skd_const_normalize(type, negate ? 0 - integer : integer);
+const BTOTokenRow* bto_token_row(BTOTokenKind kind) {
+	return &BTO_LEX_TOKENS[kind];
 }
 
 void bto_lex_init(BTOLexer* lexer, SKDString source) {

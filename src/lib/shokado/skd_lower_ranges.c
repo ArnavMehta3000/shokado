@@ -66,11 +66,11 @@ static SKDIROperand skd_lower_ranges_test(SKDLowerRanges* ranges, SKDLowerSpan s
 	const SKDType* const boolean = &SKD_TYPE_B32;
 	const SKDIROperand low = skd_lower_ranges_word(ranges, span.low);
 	if (span.low == span.high) {
-		return skd_lower_apply(lower, SKD_IR_IEQ, boolean, ranges->x, low);
+		return skd_lower_compare(lower, SKD_IR_IEQ, boolean, ranges->word, ranges->x, low);
 	}
 	const SKDIROperand offset = skd_lower_apply(lower, SKD_IR_ISUB, ranges->word, ranges->x, low);
 	const SKDIROperand width = skd_lower_ranges_word(ranges, span.high - span.low);
-	return skd_lower_apply(lower, SKD_IR_ULEQ, boolean, offset, width);
+	return skd_lower_compare(lower, SKD_IR_ULEQ, boolean, ranges->word, offset, width);
 }
 
 static SKDIROperand skd_lower_ranges_narrow(SKDLowerRanges* ranges, SKDIROperand value) {
@@ -89,14 +89,15 @@ static void skd_lower_ranges_mask(SKDLowerRanges* ranges) {
 	SKDUint64 mask = 0;
 	for (SKDLength n = current->n_spans, i = 0; i < n; i++) {
 		const SKDLowerSpan range = current->spans[i];
-		for (SKDUint64 bit = range.low - first.low; bit <= range.high - first.low; bit++) {
+		const SKDUint64 end = (range.high - first.low) & ranges->mask;
+		for (SKDUint64 bit = (range.low - first.low) & ranges->mask; bit <= end; bit++) {
 			mask |= 1ull << bit;
 		}
 	}
 	const SKDIROperand low = skd_lower_ranges_word(ranges, first.low);
 	const SKDIROperand offset = skd_lower_apply(lower, SKD_IR_ISUB, word, ranges->x, low);
 	const SKDIROperand width = skd_lower_ranges_word(ranges, span);
-	const SKDIROperand inside = skd_lower_apply(lower, SKD_IR_ULEQ, boolean, offset, width);
+	const SKDIROperand inside = skd_lower_compare(lower, SKD_IR_ULEQ, boolean, word, offset, width);
 	const SKDIROperand top = skd_lower_ranges_word(ranges, SKD_LOWER_MASK - 1);
 	const SKDIROperand amount = skd_lower_apply(lower, SKD_IR_BAND, word, offset, top);
 	const SKDIROperand bits = skd_lower_ranges_word(ranges, mask);
@@ -104,7 +105,7 @@ static void skd_lower_ranges_mask(SKDLowerRanges* ranges) {
 	const SKDIROperand one = skd_lower_ranges_word(ranges, 1);
 	const SKDIROperand bit = skd_lower_apply(lower, SKD_IR_BAND, word, shifted, one);
 	const SKDIROperand zero = skd_lower_ranges_word(ranges, 0);
-	const SKDIROperand set = skd_lower_apply(lower, SKD_IR_INE, boolean, bit, zero);
+	const SKDIROperand set = skd_lower_compare(lower, SKD_IR_INE, boolean, word, bit, zero);
 	skd_lower_finish(lower, SKD_IR_LAND, inside, set);
 }
 
@@ -185,6 +186,7 @@ static SKDIROperand skd_lower_ranges_read(SKDLowerRanges* ranges, SKDUint32 whic
 		skd_memory_fill(&global, 0, sizeof global);
 		global.symbol.name = SKD_LOWER_TABLE_NAMES[which];
 		global.symbol.type = table;
+		global.storage = SKD_IR_STORAGE_CONSTANT;
 		global.data = skd_agg(SKDIRImms){ data, size };
 		cached->globals[which] =
 			(SKDUint32)(skd_slice_length(module->globals) + skd_vec_length(ranges->tables));
@@ -214,12 +216,13 @@ static void skd_lower_ranges_search(SKDLowerRanges* ranges) {
 		const SKDIROperand stride = skd_ir_literal(step);
 		const SKDIROperand next = skd_lower_apply(lower, SKD_IR_IADD, &SKD_TYPE_U32, position, stride);
 		const SKDIROperand low = skd_lower_ranges_read(ranges, 0, next);
-		const SKDIROperand before = skd_lower_apply(lower, SKD_IR_ULEQ, boolean, low, key);
+		const SKDIROperand before =
+			skd_lower_compare(lower, SKD_IR_ULEQ, boolean, ranges->word, low, key);
 		position = skd_lower_select(lower, &SKD_TYPE_U32, before, next, position);
 	}
 	const SKDIROperand low = skd_lower_ranges_read(ranges, 0, position);
 	if (member && singles) {
-		skd_lower_finish(lower, SKD_IR_IEQ, low, key);
+		skd_lower_finish_compare(lower, SKD_IR_IEQ, ranges->word, low, key);
 		return;
 	} else if (singles && ranges->current->monotonic) {
 		skd_lower_finish(lower, SKD_IR_UMIN, position, skd_ir_literal(n_spans - 1));
@@ -232,7 +235,7 @@ static void skd_lower_ranges_search(SKDLowerRanges* ranges) {
 	const SKDIROperand offset = skd_lower_apply(lower, SKD_IR_ISUB, ranges->word, key, low);
 	if (member) {
 		const SKDIROperand span = skd_lower_ranges_read(ranges, 1, position);
-		skd_lower_finish(lower, SKD_IR_ULEQ, offset, span);
+		skd_lower_finish_compare(lower, SKD_IR_ULEQ, ranges->word, offset, span);
 	} else {
 		const SKDIROperand term = skd_lower_ranges_narrow(ranges, offset);
 		const SKDIROperand entry = skd_lower_ranges_read(ranges, 2, position);
@@ -317,7 +320,8 @@ static void skd_lower_ranges_visit(SKDIRPass* pass, SKDIRBlock* block, SKDLength
 		const SKDIROperand number =
 			skd_lower_cast(lower, SKD_IR_CONVERT, underlying, value, ranges->domain);
 		const SKDIROperand zero = skd_ir_literal(0);
-		const SKDIROperand is_zero = skd_lower_apply(lower, SKD_IR_FEQ, &SKD_TYPE_B32, number, zero);
+		const SKDIROperand is_zero =
+			skd_lower_compare(lower, SKD_IR_FEQ, &SKD_TYPE_B32, underlying, number, zero);
 		const SKDIROperand x = skd_lower_select(lower, underlying, is_zero, zero, number);
 		const SKDIROperand pattern = skd_lower_cast(lower, SKD_IR_BITCAST, bits, x, underlying);
 		ranges->x = bits == ranges->word
@@ -348,8 +352,8 @@ void skd_lower_ranges(SKDIRModule* module, SKDLowerFlags flags, SKDContext* ctx)
 	const SKDLength n_types = skd_slice_length(module->named);
 	ranges.domains = SKD_ALLOC_ARRAY(ctx, &ranges.arena->allocator, SKDLowerDomain, n_types, true);
 	ranges.tables = skd_acquire_scratch_vec(ctx, SKDIRGlobal, 4);
-	skd_lower_run(&ranges.lower.pass, module, ctx, skd_lower_ranges_function);
-	skd_ir_add_constants(module, ctx, ranges.tables, skd_vec_length(ranges.tables));
+	skd_ir_pass_apply(&ranges.lower.pass, module, ctx, skd_lower_ranges_function, SKD_NULLPTR, true);
+	skd_ir_add_globals(module, ctx, ranges.tables, skd_vec_length(ranges.tables));
 	skd_release_scratch_vec(ctx, ranges.tables);
 	skd_release_scratch(ctx, ranges.arena);
 }
