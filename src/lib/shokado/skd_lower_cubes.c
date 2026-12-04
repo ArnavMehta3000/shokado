@@ -43,7 +43,7 @@ static const SKDType* skd_lower_cubes_type(SKDLowerCubes* cubes, const SKDType* 
 	for (SKDLength i = 0; i < n_args; i++) {
 		const SKDArg arg = skd_slice_load(type->args, i);
 		args[i] = arg;
-		if (!skd_arg_known(arg)) {
+		if (!skd_arg_has_value(arg)) {
 			args[i].type = skd_lower_cubes_type(cubes, arg.type);
 		}
 		changed |= args[i].type != arg.type;
@@ -107,7 +107,7 @@ static void skd_lower_cubes_retype(SKDLowerCubes* cubes, SKDIRFunction* fn) {
 	for skd_slice_each(SKDIRBlock* const, block, fn->blocks) {
 		for skd_slice_each(SKDIRSlot, slot, (*block)->insts) {
 			SKDIRInst* const inst = slot->inst;
-			if (!skd_ir_is_typed(skd_ir_opcode(inst))) {
+			if (!skd_ir_names_type(skd_ir_opcode(inst))) {
 				continue;
 			}
 			const SKDType* const type = skd_slice_load(module->named, skd_ir_index(inst, 0));
@@ -135,9 +135,21 @@ static void skd_lower_cubes_fini(SKDLowerCubes* cubes) {
 	skd_ir_pass_fini(&cubes->pass);
 }
 
+static SKDBool skd_lower_cubes_any(const SKDIRModule* module) {
+	for skd_vec_each(const SKDType* const, type, module->types.types.keys) {
+		if (skd_lower_cubes_is(*type)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 void skd_lower_cubes(SKDIRModule* module, SKDLowerFlags flags, SKDContext* ctx) {
 	(void)flags;
 	SKDLowerCubes cubes;
+	if (!skd_lower_cubes_any(module)) {
+		return;
+	}
 	skd_lower_cubes_init(&cubes, module, ctx);
 	skd_ir_pass_run(&cubes.pass, skd_lower_cubes_function);
 	for skd_slice_each(SKDIRGlobal* const, global, module->globals) {

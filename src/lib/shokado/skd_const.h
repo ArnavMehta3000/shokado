@@ -13,14 +13,32 @@ enum SKDOperator {
 };
 typedef enum SKDOperator SKDOperator;
 
+typedef struct SKDOperatorRow SKDOperatorRow;
+
+struct SKDOperatorRow {
+	SKDString name;
+	SKDUint8  kinds;
+	SKDBool   enums;
+	SKDBool   matrices;
+};
+
 struct SKDConst {
 	const SKDType* type;
 	SKDLanes       values;
 };
 
-SKD_API SKDString skd_operator_name(SKDOperator op);
-SKD_API SKDBool skd_const_parse_integer(SKDString text, SKDUint64* value);
-SKD_API SKDUint64 skd_const_parse(SKDString text, const SKDType* type);
+SKD_API const SKDOperatorRow* skd_operator_row(SKDOperator op);
+
+// Radix accepting any literal prefix: 0b, 0o, 0x, or none.
+#define SKD_CONST_RADIX_ANY 0u
+
+// Integer literal parser. False on mismatched radix, invalid digit, no digits, or overflow.
+SKD_API SKDBool skd_const_parse_integer(SKDString text, SKDUint32 radix, SKDUint64* value);
+// Real literal parser, rounding to nearest into bits of type. Prefixed literals parse as integers.
+// False on malformed text.
+SKD_API SKDBool skd_const_parse(SKDString text, SKDUint32 radix, const SKDType* type,
+                                SKDUint64* bits);
+// Real literal truncated toward zero to integer magnitude. False when out of range.
 SKD_API SKDBool skd_const_truncate(SKDString text, SKDBool negate, SKDUint64* magnitude);
 
 SKD_API SKDLength skd_const_offset(const SKDType* type, SKDLength index);

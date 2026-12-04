@@ -4,6 +4,7 @@
 #include "skd_ir.h"
 #include "skd_ir_eval.h"
 #include "skd_eval.h"
+#include "skd_ir_verify.h"
 
 SKD_EXTERN_C_BEGIN
 
@@ -46,7 +47,9 @@ struct SKDIRInstancer {
 	SKDVec(SKDIRValue)                     dropped_args;
 	SKDVec(SKDUint32)                      value_uses;
 	SKDArena*                              scratch;
+	SKDBitset                              unknown;                // by template value, set when it depends on a constant with no value yet, backed by SKDIRInstancer::scratch
 	SKDIREval                              eval;
+	SKDIRVerifier                          verifier;               // of instances of templates read from an image
 	const SKDArg*                          bindings;
 	SKDUint64                              latch_value;
 	SKDLength                              loop_unrolls;

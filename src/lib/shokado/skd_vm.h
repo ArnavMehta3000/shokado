@@ -51,7 +51,6 @@ struct SKDVMSnapshot {
 struct SKDVM {
 	SKDBytes      memory;
 	SKDBitset     initialized;
-	const void*   table;
 	SKDUint8*     sp;
 	SKDUint8*     fp;
 	SKDUint64     lr;
@@ -60,6 +59,7 @@ struct SKDVM {
 	SKDUint64     stack_limit;
 	SKDUint32     faults;
 	SKDUint32     frames;
+	SKDUint32     unchecked;
 	SKDUint32     trace[SKD_VM_TRACE];
 	SKDStatus     status;
 	SKDBool       escaped;
@@ -81,14 +81,11 @@ typedef SKDVMFaults (*SKDVMKernel)(SKDUint32 fast, void* out, const void* a, con
 extern const SKDVMKernel SKD_VM_KERNELS[SKD_VM_OP_COUNT];
 extern const SKDVMProduct SKD_VM_PRODUCTS[2];
 
-SKD_API void skd_vm_init(SKDVM* vm, SKDBytes memory, SKDBitset initialized, SKDUint64 steps);
-SKD_API SKDStatus skd_vm_run(SKDVM* vm, SKDUint64 entry);
+void skd_vm_init(SKDVM* vm, SKDBytes memory, SKDBitset initialized, SKDUint64 steps);
+SKDStatus skd_vm_run(SKDVM* vm, SKDUint64 entry);
 SKDString skd_vm_fault_text(SKDVMFaults faults);
 SKDUint32 skd_vm_kernel(SKDIROpcode opcode);
 
-SKDUint32 skd_vm_place(const SKDType* type, SKDUint64* at);
-SKDTypes skd_vm_results(const SKDType* signature);
-SKDUint64 skd_vm_convention(const SKDType* signature, SKDUint32* params, SKDUint32* results);
 SKDBool skd_vm_load_value(const SKDVM* vm, const SKDType* type, const SKDUint8* at,
                           SKDUint64* values, SKDLength* i);
 

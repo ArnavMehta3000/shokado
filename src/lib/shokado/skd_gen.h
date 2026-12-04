@@ -21,16 +21,6 @@ enum SKDGenExtension {
 };
 typedef enum SKDGenExtension SKDGenExtension;
 
-enum SKDGenKind {
-	SKD_GEN_KIND_ANY,
-	SKD_GEN_KIND_BOOL,
-	SKD_GEN_KIND_INT,
-	SKD_GEN_KIND_SINT,
-	SKD_GEN_KIND_UINT,
-	SKD_GEN_KIND_FLOAT,
-	SKD_GEN_KIND_NUMBER
-};
-
 enum SKDLowerBit {
 #define SKD(name, ...) SKD_LOWER_BIT_##name,
 #include "tab/lower_pass.inl"
@@ -62,6 +52,7 @@ SKD_STATIC_ASSERT(SKD_LOWER_WORDS == 2, SKD_LOWER_FLAGS_FILLS_EVERY_WORD);
 #define SKD_LOWERS_SNORMS(w)     SKD_LOWER(SNORMS, w)
 #define SKD_LOWERS_NEXTAFTER(w)  (SKD_LOWER(NEXTAFTER, w) | SKD_LOWER(SNORMS, w))
 #define SKD_LOWERS_SIMDROTATE(w) SKD_LOWER(SIMDROTATE, w)
+#define SKD_LOWERS_SIMDGROUPS(w) SKD_LOWER(SIMDGROUPS, w)
 #define SKD_LOWERS_GL(w) \
 	(SKD_LOWER(DEMOTE, w) | SKD_LOWER(BASEINSTANCE, w) | SKD_LOWER(FREM, w))
 #define SKD_LOWERS_NOT_AIR(w) \
@@ -146,16 +137,6 @@ struct SKDLower {
 		skd_ir_pass_each(pass, skd_lower_##name##_visit); \
 	}
 
-SKD_INLINE SKDLength skd_lower_run(SKDIRPass* pass, SKDIRModule* module, SKDContext* ctx,
-                                   SKDIRPassWalk walk)
-{
-	skd_ir_pass_init(pass, module, ctx);
-	pass->concrete = true;
-	skd_ir_pass_run(pass, walk);
-	skd_ir_pass_fini(pass);
-	return pass->changed;
-}
-
 SKD_INLINE const SKDType* skd_lower_intern_vector(SKDIRPass* pass, SKDScalarType scalar,
                                                   SKDUint32 lanes)
 {
@@ -172,6 +153,11 @@ SKD_INLINE const SKDType* skd_lower_intern_reference(SKDIRPass* pass, const SKDT
 	return reference;
 }
 
+SKD_INLINE SKDLowerPlace skd_lower_site(const SKDIRSite* sites, SKDIRValue value) {
+	const SKDLowerPlace place = { sites[value].block, sites[value].index };
+	return place;
+}
+
 SKD_INLINE SKDIRValue skd_lower_value_at(const SKDIRInst* inst, SKDLength index) {
 	return skd_ir_is_literal_at(inst, index) ? SKD_IR_VALUE_NONE : skd_ir_index(inst, index);
 }
@@ -185,13 +171,23 @@ SKD_INLINE SKDIROperand skd_lower_insert(SKDIRPass* pass, SKDLowerPlace at, SKDI
 	return skd_ir_value(value);
 }
 
+SKD_INLINE SKDIROperand skd_lower_named(SKDIRPass* pass, const SKDType* type) {
+	SKDUint32 type_id = 0;
+	skd_ir_name_type(pass->module, pass->ctx, type, &type_id);
+	return skd_ir_literal(type_id);
+}
+
+SKD_INLINE SKDIRValue skd_lower_alloca(SKDIRPass* pass, SKDLowerPlace at, const SKDType* type) {
+	const SKDIROperand named = skd_lower_named(pass, type);
+	const SKDType* const ref = skd_lower_intern_reference(pass, type, SKD_SPACE_THREAD);
+	return skd_lower_insert(pass, at, SKD_IR_ALLOCA, ref, &named, 1).word;
+}
+
 SKD_INLINE SKDIROperand skd_lower_insert_cast(SKDIRPass* pass, SKDLowerPlace at, SKDIROpcode opcode,
                                               const SKDType* to, SKDIROperand value,
                                               const SKDType* from)
 {
-	SKDUint32 type_id = 0;
-	skd_ir_name_type(pass->module, pass->ctx, from, &type_id);
-	const SKDIROperand operands[2] = { skd_ir_literal(type_id), value };
+	const SKDIROperand operands[2] = { skd_lower_named(pass, from), value };
 	return skd_lower_insert(pass, at, opcode, to, operands, 2);
 }
 
@@ -206,6 +202,13 @@ SKD_INLINE SKDIROperand skd_lower_apply(SKDLower* lower, SKDIROpcode opcode, con
 {
 	const SKDIROperand operands[2] = { a, b };
 	return skd_lower_emit(lower, opcode, type, operands, skd_ir_is_none(b) ? 1 : 2);
+}
+
+SKD_INLINE SKDIROperand skd_lower_compare(SKDLower* lower, SKDIROpcode opcode, const SKDType* type,
+                                          const SKDType* operand, SKDIROperand a, SKDIROperand b)
+{
+	const SKDIROperand operands[3] = { skd_lower_named(&lower->pass, operand), a, b };
+	return skd_lower_emit(lower, opcode, type, operands, 3);
 }
 
 SKD_INLINE SKDIROperand skd_lower_select(SKDLower* lower, const SKDType* type, SKDIROperand test,
@@ -234,6 +237,21 @@ SKD_INLINE void skd_lower_rebuild(SKDIRPass* pass, SKDIRSlot* slot, SKDIROpcode 
 	pass->changed++;
 }
 
+// Append implicit arguments to a call. Room for them is left by SKD_IR_IMPLICIT.
+SKD_INLINE void skd_lower_add_args(SKDIRPass* pass, SKDIRSlot* slot, const SKDIROperand* args,
+                                   SKDUint32 count)
+{
+	const SKDUint32 n_operands = (SKDUint32)skd_slice_length(skd_ir_operands(slot->inst));
+	SKDIROperand operands[SKD_IR_LIMIT];
+	for (SKDUint32 i = 0; i < n_operands; i++) {
+		operands[i] = skd_ir_operand(slot->inst, i);
+	}
+	for (SKDUint32 i = 0; i < count; i++) {
+		operands[n_operands + i] = args[i];
+	}
+	skd_lower_rebuild(pass, slot, SKD_IR_CALL, operands, n_operands + count);
+}
+
 SKD_INLINE void skd_lower_finish(SKDLower* lower, SKDIROpcode opcode, SKDIROperand a,
                                  SKDIROperand b)
 {
@@ -241,11 +259,18 @@ SKD_INLINE void skd_lower_finish(SKDLower* lower, SKDIROpcode opcode, SKDIROpera
 	skd_lower_rebuild(&lower->pass, lower->slot, opcode, operands, skd_ir_is_none(b) ? 1 : 2);
 }
 
+SKD_INLINE void skd_lower_finish_compare(SKDLower* lower, SKDIROpcode opcode,
+                                         const SKDType* operand, SKDIROperand a, SKDIROperand b)
+{
+	const SKDIROperand operands[3] = { skd_lower_named(&lower->pass, operand), a, b };
+	skd_lower_rebuild(&lower->pass, lower->slot, opcode, operands, 3);
+}
+
 typedef void (*SKDGenEnter)(void* udata, const SKDIRFunction* fn);
 typedef void (*SKDGenVisit)(void* udata, SKDIRInst* inst);
 
 struct SKDGenerator {
-	const SKDIRModule*   module;
+	SKDIRModule*         module;
 	const SKDGenOptions* options;
 	SKDStream*           stream;
 	SKDContext*          ctx;
@@ -275,9 +300,10 @@ SKDStatus skd_gen_execute(SKDGenerator* generator, SKDLength size, SKDGenerator 
                           void (*execute)(void* udata));
 void skd_gen_check(SKDGenerator* generator, const SKDIRFunction* fn);
 void skd_gen_check_scope(const SKDGenerator* generator, SKDUint32 scope, SKDStatus status);
+SKDBool skd_gen_is_constant(const SKDIRInst* inst, const SKDBool* constants);
 SKDLayoutRule skd_gen_buffer_layout(const SKDType* contents);
 SKDString skd_gen_layout_name(SKDLayoutRule rule);
-SKDLayoutRule skd_gen_check_gl_buffer(SKDGenerator* generator, const SKDIRGlobal* global);
+SKDLayoutRule skd_gen_check_gl_buffer(SKDGenerator* generator, SKDIRBind bind, const SKDType* type);
 void skd_gen_check_gl_texels(SKDGenerator* generator, const SKDUint8* samples, SKDStatus status);
 void skd_gen_walk(SKDGenerator* generator, SKDUint8* samples, SKDGenEnter enter, SKDGenVisit visit,
                   void* udata);

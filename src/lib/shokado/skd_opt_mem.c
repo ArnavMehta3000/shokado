@@ -23,6 +23,7 @@ struct SKDOptMemoryNode {
 	SKDUint32    alias;
 	SKDUint32    value_at;
 	SKDUint32    stored_at;
+	SKDUint32    stored_calls;
 	SKDUint32    subtree[2];
 	SKDUint32    direct[2];
 	SKDBool      listed;
@@ -43,6 +44,7 @@ struct SKDOptMemory {
 	SKDLength                           n_touched;
 	SKDLength                           n_saved;
 	SKDLength                           loads; // count of loads replaced by a known value
+	SKDUint32                           calls;
 	SKDOptFlags                         flags;
 };
 
@@ -88,7 +90,7 @@ static SKDUint32 skd_opt_memory_intern(SKDOptMemory* memory, SKDUint64 key, SKDU
 	if (!skd_map_find(skd_u64, &memory->nodes, key, &found)) {
 		const SKDUint32 alias = exact ? found : memory->nodes.values[parent].alias;
 		const SKDOptMemoryNode node = {
-			SKD_IR_NONE, SKD_NULLPTR, parent, alias, 0, 0, { 0, 0 }, { 0, 0 }, false
+			SKD_IR_NONE, SKD_NULLPTR, parent, alias, 0, 0, 0, { 0, 0 }, { 0, 0 }, false
 		};
 		skd_map_insert(memory->pass.ctx, skd_u64, &memory->nodes, key, node);
 	}
@@ -155,12 +157,13 @@ static void skd_opt_memory_access(SKDOptMemory* memory, SKDIRInst* inst, SKDBool
 	if (store && (memory->flags & SKD_OPT_DSE)) {
 		// store p, a; store p, b -> store p, b
 		const SKDUint32 reads = skd_opt_memory_version(memory, at, false);
-		if (node->stored && node->stored_at == reads) {
+		if (node->stored && node->stored_at == reads && node->stored_calls == memory->calls) {
 			skd_ir_inst_nop(node->stored);
 			memory->pass.changed++;
 		}
 		node->stored = inst;
 		node->stored_at = reads;
+		node->stored_calls = memory->calls;
 	}
 	skd_opt_memory_bump(memory, at, store);
 	if (!node->listed) {
@@ -212,7 +215,7 @@ static void skd_opt_memory_block(SKDOptMemory* memory, SKDIRBlock* block) {
 			skd_ir_pass_rewrite(&memory->pass, elem);
 			SKDIRInst* const inst = elem->inst;
 			const SKDIROpcode opcode = skd_ir_opcode(inst);
-			const SKDUint8 effect = skd_ir_pass_effect_of(memory->pass.effects, inst);
+			const SKDUint16 effect = skd_ir_pass_effect_of(memory->pass.effects, inst);
 			if (opcode == SKD_IR_GLOBAL) {
 				const SKDUint64 key = SKD_OPT_MEMORY_GLOBAL | skd_ir_index(inst, 0);
 				memory->at[skd_ir_result(inst)] = skd_opt_memory_intern(memory, key, 0, true);
@@ -221,10 +224,7 @@ static void skd_opt_memory_block(SKDOptMemory* memory, SKDIRBlock* block) {
 			} else if (opcode == SKD_IR_LOAD || opcode == SKD_IR_STORE) {
 				skd_opt_memory_access(memory, inst, opcode == SKD_IR_STORE);
 			} else if (opcode == SKD_IR_CALL && !(effect & SKD_IR_PASS_EFFECT_IMPURE)) {
-				const SKDLength m = effect & SKD_IR_PASS_EFFECT_READS ? memory->n_touched : 0;
-				for (SKDLength j = 0; j < m; j++) {
-					memory->nodes.values[memory->touched[j]].stored = SKD_NULLPTR;
-				}
+				memory->calls += (effect & SKD_IR_PASS_EFFECT_READS) != 0;
 			} else if (effect & SKD_IR_PASS_EFFECT_IMPURE && opcode != SKD_IR_IMGSTORE
 			        && opcode != SKD_IR_BR)
 			{

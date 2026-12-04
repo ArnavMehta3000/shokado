@@ -1,5 +1,4 @@
 #include "bto_host.h"
-#include "skd_ir_verify.h"
 
 void host_imports_init(HostImports* imports) {
 	imports->paths[0] = SKD_STRING(".");
@@ -12,9 +11,7 @@ void host_imports_fini(HostImports* imports) {
 	for (SKDLength n = imports->n_modules, i = 0; i < n; i++) {
 		skd_ir_module_fini(&imports->modules[i]);
 	}
-	if (skd_slice_data(imports->program)) {
-		host_free_program_directory(imports->program);
-	}
+	host_free_string(imports->program);
 }
 
 SKDBool host_add_search_path(HostImports* imports, SKDString path) {
@@ -41,8 +38,7 @@ static SKDStatus host_find(Host* host, const HostImports* imports, SKDString nam
 			skd_raise(&host->context, SKD_STATUS_OOM);
 			return SKD_STATUS_OOM;
 		} else if (skd_file_open(filesystem, *path, SKD_FILE_MODE_READ, &file) == SKD_STATUS_OK) {
-			skd_file_close(filesystem, file);
-			return SKD_STATUS_OK;
+			return skd_file_close(filesystem, file);
 		}
 	}
 	return SKD_STATUS_NOT_FOUND;
@@ -72,9 +68,6 @@ static SKDStatus host_read_import(Host* host, HostImports* imports, SKDString na
 	} else if (status == SKD_STATUS_OK) {
 		status = bytecode_read(host, path, module);
 		imports->n_modules++;
-	}
-	if (status == SKD_STATUS_OK) {
-		status = skd_ir_verify(module, &host->context);
 	}
 	if (status == SKD_STATUS_OK && !skd_string_equal(module->name, name)) {
 		skd_report(&host->context, at, "{} contains module '{}', not '{}'", path, module->name, name);
@@ -118,4 +111,18 @@ SKDStatus host_read_imports(Host* host, HostImports* imports, const BTOAST* ast)
 		imports->given[i] = &imports->modules[i];
 	}
 	return SKD_STATUS_OK;
+}
+
+SKDStatus host_compile(Host* host, HostImports* imports, BTOAST* ast, SKDString source,
+                       SKDIRModule* module, const BTOSemaOptions* options)
+{
+	BTOParser parser;
+	bto_parse_init(&parser, ast);
+	const SKDStatus parsed = bto_parse(&parser, host->file, source, &host->context);
+	SKDStatus status = ast->root ? host_read_imports(host, imports, ast) : parsed;
+	if (status == SKD_STATUS_OK) {
+		const SKDIRModules given = { imports->given, imports->n_modules };
+		status = bto_sema(ast, given, module, options, &host->context);
+	}
+	return parsed != SKD_STATUS_OK ? parsed : status;
 }
