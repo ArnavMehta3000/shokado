@@ -63,6 +63,13 @@ if is_plat("windows") then
 	add_defines("_CRT_SECURE_NO_WARNINGS")
 end
 
+-- use 8MiB stack (like Makefile) on Win32 and Linux
+if is_plat("windows") then
+	add_ldflags("/STACK:8388608", { force = true })
+elseif is_plat("mingw") then
+	add_ldflags("-Wl,--stack,8388608", { force = true })
+end
+
 if is_mode("debug") then
 	add_defines("BENTO_DEBUG")
 elseif is_mode("release") then
