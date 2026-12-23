@@ -402,6 +402,7 @@ TEST_ENTRIES = entries('''
 	context-samples:shade.frag context-samples:fade.frag builtin-outputs:layered.vert
 	builtin-outputs:deeper.frag builtin-outputs:shallower.frag interpolate-sampling:project.vert
 	interpolate-sampling:shade.frag immediates:project.vert immediates:shade.frag immediates:fill.comp
+	immediates:textured.frag
 ''')
 ES_ENTRIES = entries('''
 	test:project.vert test:tint.frag test:shade.frag glsl-names:shade.frag glsl-index:main.comp
@@ -432,7 +433,8 @@ AIR_ENTRIES = entries('''
 	spirv-bindless:join spirv-bindless:bound spirv-bindless:stamp sampling:stored
 	context-samples:shade context-samples:fade builtin-outputs:layered builtin-outputs:deeper
 	builtin-outputs:shallower interpolate-sampling:project interpolate-sampling:shade
-	immediates:project immediates:shade immediates:fill
+	immediates:project immediates:shade immediates:fill immediates:textured immediates:stamp
+	immediates-samplers:blit
 ''')
 # Entry points using 8-bit buffers, tuples, struct values, references to structs, or math with no
 # translation to DXIL yet.
@@ -450,7 +452,7 @@ DXIL_IMAGE_ENTRIES = entries('''
 ''')
 LINKED_ENTRIES = entries('''
 	lower-integers:integers lower-reals:reals lower-narrow:narrow lower-bytes:narrow
-	lower-bitfields:wide
+	lower-bitfields:wide lower-widths:wide lower-widths:narrow lower-widths:negate
 ''')
 VULKAN_ENTRIES = entries('''
 	spirv-texture:paint spirv-texture:copy spirv-bindings:joined sampling:joined
@@ -540,7 +542,7 @@ def spirv_word_counts():
 @test
 def generated_by_bto_c():
 	sbc = compile('air-kernel', name='gen')
-	for target in ('glsl', 'spirv', 'dxil', 'air', 'vm'):
+	for target in ('glsl', 'spirv', 'dxil', 'air'):
 		direct = bto_c('-o', NULL, '--gen=' + target, '--entry=twice', source('air-kernel')).out
 		expect.same(direct, skd_llc('--target=' + target, '--entry=twice', sbc, '-o', '-').out,
 			'%s from bto-c and skd-llc' % target)
@@ -610,6 +612,83 @@ def ifconv_ternary():
 	expect(glsl('optifconv-ternary', 'main', '--opt')).count(r'^\s*if \(', 3)
 
 
+# Sequences over SKD_VALUE_LIMIT (128 bytes) are built in memory with loops instead of large
+# constructs or chains of inserts and extracts, regardless of element count.
+@test
+def large_initializers():
+	sbc = work('build-large-init.sbc')
+	ir = bto_c('-o', sbc, '--ir', source('build-large-init')).text
+	skd('val', sbc)
+	sections = {}
+	for block in ir.split('\nfn @')[1:]:
+		name = block.split('(', 1)[0]
+		sections[name] = block
+	for name in ('small_f32', 'small_mat'):
+		fn = expect(sections[name])
+		fn.has(r' = construct ')
+		fn.lacks(r'loop\.dispatch')
+	for name in ('large_f32', 'large_mat', 'huge'):
+		fn = expect(sections[name])
+		fn.has(r'loop\.dispatch')
+		fn.lacks(r' = (construct|insert|extract) ')
+	expect(sections['check_loops']).lacks(r' = (insert|extract) ')
+	# 32*2 + 5 (= 69) + 1 + 5 + 2 + 3 + 9 + 2 + 7 = 98.0
+	expect(sections['checked']).has(r'return \$98\.0$')
+
+
+# Nested ternaries and nested ifs with local variables emit one PHI per level, not N*(N+1)/2 dead
+# PHIs carrying out-of-scope slots. Loop-carried variables read only inside an if still merge.
+@test
+def nested_phis():
+	n = 100
+	chain = ' : '.join('x == %d ? d.v[%d]' % (i, i) for i in range(n)) + ' : d.v[%d]' % n
+	ifs = []
+	for i in range(n):
+		ifs.append('\tif x == %d { let t%d = d.v[%d]; out = t%d + 1; } else {' % (i, i, i, i))
+	ifs.append('\tout = d.v[%d];' % n)
+	ifs.append('\t' + '}' * n)
+	src = write('nested-phis.bento', '''
+struct Data { [[storage(0)]] v: [array; _]u32, }
+
+const fn carried(n: u32) -> u32 {
+	let acc: u32 = 0;
+	for let i: u32 = 0; i < n; i += 1 {
+		if i %% 2 == 0 {
+			acc = acc + i + 1;
+		}
+	}
+	return acc;
+}
+
+const CARRIED = carried(6);
+
+[[stage(.Compute), workgroup_size(1)]]
+fn ternaries(d: Data) {
+	let x = d.v[0];
+	d.v[1] = %s;
+	d.v[2] = CARRIED;
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn branches(d: Data) {
+	let x = d.v[0];
+	let out: u32 = 0;
+%s
+	d.v[1] = out;
+}
+''' % (chain, '\n'.join(ifs)))
+	sbc = work('nested-phis.sbc')
+	ir = bto_c('-o', sbc, '--ir', src).text
+	skd('val', sbc)
+	sections = {}
+	for block in ir.split('\nfn @')[1:]:
+		sections[block.split('(', 1)[0]] = block
+	expect(sections['ternaries']).count(r' = phi ', n)
+	# i = 0, 2, 4 -> (0+1) + (2+1) + (4+1) = 9
+	expect(sections['ternaries']).has(r'store %r\d+, \$9\b')
+	expect(sections['branches']).count(r' = phi ', n)
+
+
 # Lines end at '\n', '\r\n', or a lone '\r', and characters are counted from the start of the line.
 @test
 def lsp_positions():
@@ -629,6 +708,273 @@ def lsp_symbols_scale():
 		lsp_symbols(text)
 		return time.perf_counter() - start
 	scales('symbols', 2000, measure)
+
+
+# Linking many globals that share a name (such as local constants) stays linear.
+@test
+def link_shared_names():
+	def measure(n):
+		body = ''.join('\t{ const C = [array; 2]u32 { %d, 1 }; s += C[i & 1]; }\n' % k for k in range(n))
+		src = write('shared-names-%d.bento' % n,
+			'module m;\nexport fn f(i: u32) -> u32 {\n\tlet s: u32 = 0;\n%s\treturn s;\n}\n' % body)
+		sbc = work('shared-names-%d.sbc' % n)
+		bto_c('-o', sbc, src)
+		return skd_link('-o', work('shared-names-%d.link.sbc' % n), sbc).seconds
+	scales('link_shared_names', 1000, measure)
+
+
+# Looping over a domain or enum steps through a shared constant run table instead of an R-deep
+# select chain per loop, so N loops over N runs stay linear and const for handles sparse domains.
+@test
+def domain_run_loops():
+	def loops(n):
+		vals = ', '.join(str(3 * i) for i in range(n))
+		body = ''.join('\tfor x in D { s += (x as u32) * %d; }\n' % i for i in range(n))
+		return ('struct Data { [[storage(0)]] out: u32, }\n'
+			'domain D : u32 { %s }\n'
+			'[[stage(.Compute), workgroup_size(1)]]\n'
+			'fn main(d: Data) {\n\tlet s: u32 = 0;\n%s\td.out = s;\n}\n' % (vals, body))
+	compiles(loops, 400)
+	sparse = ', '.join(str(3 * i) for i in range(600))
+	src = write('domain-runs.bento', '''
+struct Data { [[storage(0)]] out: [array; 9]u32, }
+
+domain Sparse : u32 { %s }
+domain Mixed : u32 { 1, 4, 9, 10, 20..=30 }
+domain ByteTop : u8 { 2, 253..=255 }
+domain Signed : i32 { -10..=-8, -1, 5..=7 }
+domain OneFloat : f32 { 2.5 }
+domain MultiFloat : f32 { 1.0, 2.5, 4.0 }
+enum Gaps : u32 { A = 0, B = 3, C = 4, D = 10 }
+
+const fn sum_sparse() -> u32 {
+	let s: u32 = 0;
+	const for x in Sparse { s += x as u32; }
+	return s;
+}
+
+const fn sum_mixed() -> u32 {
+	let a: u32 = 0;
+	for x in Mixed { a += x as u32; }
+	let b: u32 = 0;
+	const for x in Mixed { b += x as u32; }
+	return a * 1000 + b;
+}
+
+const fn ctrl_mixed() -> u32 {
+	let s: u32 = 0;
+	for x in Mixed {
+		let v = x as u32;
+		if v == 4 || v == 10 { continue; }
+		if v == 25 { break; }
+		s += v;
+	}
+	return s;
+}
+
+const fn early_const() -> u32 {
+	let s: u32 = 0;
+	const for x in Mixed {
+		const if (x as u32) == 22 { return s; }
+		s += x as u32;
+	}
+	return 9999;
+}
+
+const fn byte_top() -> u32 {
+	let a: u32 = 0;
+	for x in ByteTop { a += x as u32; }
+	let b: u32 = 0;
+	const for x in ByteTop { b += x as u32; }
+	return a * 1000 + b;
+}
+
+const fn signed_sum() -> u32 {
+	let a: i32 = 0;
+	for x in Signed { a += x as i32; }
+	let b: i32 = 0;
+	const for x in Signed { b += x as i32; }
+	return ((a + 100) as u32) * 1000 + ((b + 100) as u32);
+}
+
+const fn float_sum() -> u32 {
+	let a: f32 = 0.0;
+	for x in OneFloat { a += x as f32; }
+	const for x in OneFloat { a += x as f32; }
+	for x in MultiFloat { a += x as f32; }
+	const for x in MultiFloat { a += x as f32; }
+	return (a * 2.0) as u32;
+}
+
+const fn enum_sum() -> u32 {
+	let a: u32 = 0;
+	for x in Gaps { a += x as u32; }
+	let b: u32 = 0;
+	const for x in Gaps { b += x as u32; }
+	return a * 100 + b;
+}
+
+const R0 = sum_sparse();
+const R1 = sum_mixed();
+const R2 = ctrl_mixed();
+const R3 = early_const();
+const R4 = byte_top();
+const R5 = signed_sum();
+const R6 = float_sum();
+const R7 = enum_sum();
+
+[[stage(.Compute), workgroup_size(1)]]
+fn main(d: Data) {
+	d.out[0] = R0;
+	d.out[1] = R1;
+	d.out[2] = R2;
+	d.out[3] = R3;
+	d.out[4] = R4;
+	d.out[5] = R5;
+	d.out[6] = R6;
+	d.out[7] = R7;
+	let s: u32 = 0;
+	for x in Mixed { s += x as u32; }
+	for x in Mixed { s += x as u32; }
+	d.out[8] = s;
+}
+''' % sparse)
+	sbc = work('domain-runs.sbc')
+	ir = bto_c('-o', sbc, '--ir', src).text
+	skd('val', sbc)
+	# Six multi-run domains across 15 loops share one @runs table each (OneFloat needs none).
+	expect(ir).count(r'^global @runs\b', 6)
+	expect(ir).has(r'store %r\d+, \$539100\b')
+	expect(ir).has(r'store %r\d+, \$299299\b')
+	expect(ir).has(r'store %r\d+, \$120\b')
+	expect(ir).has(r'store %r\d+, \$65\b')
+	expect(ir).has(r'store %r\d+, \$764764\b')
+	expect(ir).has(r'store %r\d+, \$90090\b')
+	expect(ir).has(r'store %r\d+, \$40\b')
+	expect(ir).has(r'store %r\d+, \$1717\b')
+
+
+# Dynamic and constant 'for i in j..<k' / 'for i in j..=k' work for signed (including negative),
+# unsigned, narrow, 64-bit, empty, and const-generic bounds without materializing range arrays.
+@test
+def dynamic_ranges():
+	src = write('dynamic-ranges.bento', '''
+struct Data { [[storage(0)]] out: [array; 14]u32, }
+
+const fn sum_u32(a: u32, b: u32, inc: b32) -> u32 {
+	let s: u32 = 0;
+	if inc {
+		for x in a..=b { s += x; }
+	} else {
+		for x in a..<b { s += x; }
+	}
+	return s;
+}
+
+const fn sum_i32(a: i32, b: i32, inc: b32) -> i32 {
+	let s: i32 = 0;
+	if inc {
+		for x in a..=b { s += x; }
+	} else {
+		for x in a..<b { s += x; }
+	}
+	return s;
+}
+
+const fn sum_i64(a: i64, b: i64) -> i64 {
+	let s: i64 = 0;
+	for x in a..=b { s += x; }
+	return s;
+}
+
+const fn sum_i8_full(a: i8, b: i8) -> i32 {
+	let s: i32 = 0;
+	for x in a..=b { s += x as i32; }
+	return s;
+}
+
+const fn sum_u8_top(a: u8, b: u8) -> u32 {
+	let s: u32 = 0;
+	for x in a..=b { s += x as u32; }
+	return s;
+}
+
+const fn sum_u64_top(a: u64, b: u64) -> u32 {
+	let s: u32 = 0;
+	for x in a..=b { s += (x & 0xff) as u32; }
+	return s;
+}
+
+const fn ctrl(a: i32, b: i32) -> i32 {
+	let s: i32 = 0;
+	for x in a..=b {
+		if x == -2 || x == 1 { continue; }
+		if x == 3 { break; }
+		s += x;
+	}
+	return s;
+}
+
+const fn unrolled(const a: i32, const b: i32) -> i32 {
+	let s: i32 = 0;
+	const for x in a..=b { s += x; }
+	return s;
+}
+
+const R0 = sum_u32(2, 6, false);            // 2+3+4+5 = 14
+const R1 = sum_u32(2, 6, true);             // 2+3+4+5+6 = 20
+const R2 = sum_u32(0, 0, false);            // empty -> 0
+const R3 = sum_u32(5, 3, true);             // inverted -> 0
+const R4 = (sum_i32(-10, -8, true) + 100) as u32;   // -27 + 100 = 73
+const R5 = (sum_i32(-5, 5, true) + 100) as u32;     // 0 + 100 = 100
+const R6 = (sum_i32(-1, -5, false) + 100) as u32;   // empty -> 100
+const R7 = (sum_i64(-5, -1) + 100) as u32;          // -15 + 100 = 85
+const R8 = (sum_i8_full(-128, 127) + 200) as u32;   // -128 + 200 = 72
+const R9 = sum_u8_top(253, 255);                    // 253+254+255 = 762
+const R10 = sum_u64_top(0xfffffffffffffffe, 0xffffffffffffffff); // 254+255 = 509
+const R11 = (ctrl(-4, 5) + 100) as u32;             // (-4)+(-3)+(-1)+0+2 = -6 -> 94
+const R12 = (unrolled(-4, 2) + 100) as u32;         // -4-3-2-1+0+1+2 = -7 -> 93
+const R13 = (unrolled(5, 3) + 100) as u32;          // empty -> 100
+
+[[stage(.Compute), workgroup_size(1)]]
+fn main(d: Data) {
+	d.out[0] = R0;
+	d.out[1] = R1;
+	d.out[2] = R2;
+	d.out[3] = R3;
+	d.out[4] = R4;
+	d.out[5] = R5;
+	d.out[6] = R6;
+	d.out[7] = R7;
+	d.out[8] = R8;
+	d.out[9] = R9;
+	d.out[10] = R10;
+	d.out[11] = R11;
+	d.out[12] = R12;
+	d.out[13] = R13;
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn runtime_loop(d: Data) {
+	let lo = d.out[0] as i32;
+	let hi = d.out[1] as i32;
+	let s: i32 = 0;
+	for x in lo..=hi { s += x; }
+	for y in 0..<d.out[2] { s += y as i32; }
+	let big = [array; ?]u32 { ...0..=100000 };
+	d.out[3] = s as u32 + big[d.out[0]];
+}
+''')
+	sbc = work('dynamic-ranges.sbc')
+	ir = bto_c('-o', sbc, '--ir', src).text
+	skd('val', sbc)
+	# No constant global materialized for the 100,001-element runtime spread.
+	expect(ir).lacks(r'^global @folded\b')
+	for value in (14, 20, 0, 73, 100, 85, 72, 762, 509, 94, 93):
+		expect(ir).has(r'store %%r\d+, \$%d\b' % value)
+	for target in ('glsl', 'spirv', 'air', 'dxil'):
+		skd('llc', '--target=' + target, '--entry=runtime_loop', sbc, '-o',
+			work('dynamic-ranges.' + target))
 
 
 # Saying 'using module' again for a module already brought in costs nothing more.
@@ -818,6 +1164,17 @@ def algebra_split():
 
 
 @test
+def algebra_splat_unary():
+	sbc = work('optalgebra-splat.sbc')
+	bto_c('--opt', '-o', sbc, source('optalgebra-splat'))
+	skd('val', sbc)
+	dxil(work('optalgebra-splat.dxil'), '--opt', '--entry=main', sbc)
+	for target in ('glsl', 'spirv', 'air'):
+		skd('llc', '--target=' + target, '--opt', '--entry=main', sbc, '-o',
+			work('optalgebra-splat.' + target))
+
+
+@test
 def algebra_choose():
 	ir = opt_ir('optalgebra-choose')
 	wants = {'yes': r'^\treturn \$true$', 'no': r'^\treturn \$false$', 'choose': r'^\treturn %r1$'}
@@ -885,6 +1242,14 @@ def fold_builtins():
 	main = expect(ir[ir.index('\nfn @main') + 1:])
 	main.lacks(r' = (fceil|fround|froundeven|ffract|isign|iabs|ilsb|imsb|umsb|isnan|isinf|isfinite) ')
 	main.lacks(r' = (isnormal|fldexp|mtranspose|shuffle|bfi|ibfe|ubfe|fsign|fmin|bitcast) ')
+
+
+# 64-bit bit fields with 32-bit offsets and counts are folded to their values.
+@test
+def fold_widths():
+	main = expect(opt_ir('optfold-widths'))
+	for value in ('255', '22136', '280375465082880', '-8'):
+		main.has(r'store %r\d+, \$' + value + '$')
 
 
 @test
@@ -1308,6 +1673,8 @@ def interpolate_sampling():
 
 # Immediates are one block for the module. Vulkan has them as push constants and leaves the
 # constant buffers where they are. Elsewhere the block is constant buffer 0 and the others follow it.
+# Samplers in immediates are a module of their own, as OpenGL refuses them. Images in immediates
+# are checked as SPIR-V only, since glslang cannot construct an image from a bindless handle.
 @test
 def immediate_block():
 	sbc = compile('immediates', name='immediates')
@@ -1327,13 +1694,19 @@ def immediate_block():
 		error=r'GLSL ES has no offsets in uniform blocks for immediates')
 	dumped = dxc_dump(dxil(work('immediates.dxil'), '--entry=project', sbc))
 	if dumped:
-		expect(dumped).has(r'%Immediates\* undef, !"", i32 0, i32 0, i32 1, i32 100,')
+		expect(dumped).has(r'%Immediates\* undef, !"", i32 0, i32 0, i32 1, i32 136,')
 		expect(dumped).has(r'%Constants0\* undef, !"", i32 0, i32 1, i32 1,')
 	if llvm():
 		air = expect(air_module(work('immediates.metallib'), 'project', sbc))
 		air.has(r'"air.location_index", i32 0, i32 1, !"air.read", .*!"uchar", !"air.arg_name", '
 			r'!"immediate0"')
 		air.has(r'"air.location_index", i32 1, i32 1, .*!"air.arg_name", !"constant0"')
+	for env in ('vulkan1.2', 'opengl4.5'):
+		spirv(work('stamp.spv'), env, '--entry=stamp', sbc)
+	samplers = compile('immediates-samplers', name='samplers')
+	spirv(work('samplers.spv'), 'vulkan1.2', '--entry=blit', samplers)
+	expect.fails(skd_llc, '--target=glsl', '--entry=blit', samplers, '-o', NULL,
+		error=r'OpenGL has no separate samplers')
 
 
 # bento.h shares a translation unit with whatever was included before it. It compiles after every
@@ -1790,9 +2163,8 @@ def feature_resources():
 		for flags in RAW_AND_OPT:
 			for entry in ('main', 'filtered'):
 				dxil(work('resources.%d.%s.dxil' % (n, entry)), '--entry=' + entry, *flags, *given, sbc)
-				for target in ('air', 'vm'):
-					skd_llc('--target=' + target, '--entry=' + entry, *flags, *given, sbc, '-o',
-						work('resources.%d.%s.%s' % (n, entry, target)))
+				skd_llc('--target=air', '--entry=' + entry, *flags, *given, sbc, '-o',
+					work('resources.%d.%s.air' % (n, entry)))
 
 
 # Compile-time reads of features stay in the module until values are given to skd-llc with
@@ -1811,6 +2183,13 @@ def feature_values():
 		'-o', NULL, error=r"expected a value of 'PassCount' for 'Lighting.Passes' but found 'abc'")
 	for steps in ('abc', '0x', '12z', '_', '0x_'):
 		bto_c('--steps=' + steps, source('features-const'), '-o', NULL, fails=True)
+	# Step budget is shared across const fn calls and charged for block copies.
+	bto_c('--steps=5000', source('eval-steps'), '-o', NULL)
+	expect.fails(bto_c, '--steps=500', source('eval-steps'), '-o', NULL,
+		error=r'step limit reached')
+	bto_c('--steps=5000', source('eval-churn'), '-o', NULL)
+	expect.fails(bto_c, '--steps=500', source('eval-churn'), '-o', NULL,
+		error=r'step limit reached')
 	expect.fails(skd_llc, '--feature=Lighting.Shadows=true', sbc, '-o', NULL,
 		error=r"'Lighting.Passes' is not given")
 	expect.fails(skd_llc, '--feature=Lighting.Shadowz=true', '--feature=Lighting.Passes=3', sbc,
@@ -1852,6 +2231,35 @@ def refused_targets():
 	skd_llc('--es', '--entry=gather', sbc, '-o', NULL, fails=True)
 	skd_llc('--spirv=1.3', '--entry=tint', sbc, '-o', NULL, fails=True)
 	skd_llc('--es', '--target=spirv', '--entry=tint', sbc, '-o', NULL, fails=True)
+	for result, pattern in (
+		(skd_llc('--math-flags=nosignedzeros', sbc, '-o', NULL, fails=True),
+			r"^--math-flags: unknown flag 'nosignedzeros' \(.*nosignedzero.*\)$"),
+		(bto_c('--math-flags=nonans,nosignedzeros', '-o', NULL, source('test'), fails=True),
+			r"^--math-flags: unknown flag 'nosignedzeros' \(.*nosignedzero.*\)$"),
+		(skd_llc('--target=bogus', sbc, '-o', NULL, fails=True),
+			r"^--target: unknown value 'bogus' \(glsl, bto, spirv, air, dxil, null\)$"),
+		(bto_c('--gen=bogus', '-o', NULL, source('test'), fails=True),
+			r"^--gen: unknown value 'bogus' \(glsl, bto, spirv, air, dxil, null\)$"),
+		(skd_llc('--spirv=1.9', '--target=spirv', sbc, '-o', NULL, fails=True),
+			r"^--spirv: unknown value '1\.9' \(1\.0, 1\.1, 1\.2, 1\.3, 1\.4, 1\.5, 1\.6\)$"),
+		(skd_llc('--feature=bad', sbc, '-o', NULL, fails=True),
+			r"^--feature: expected NAME\.FIELD=VALUE, not 'bad'$"),
+		(bto_c('--steps=0', '-o', NULL, source('test'), fails=True),
+			r"^--steps: invalid value '0'$"),
+		(bto_c('--memory=abc', '-o', NULL, source('test'), fails=True),
+			r"^--memory: invalid value 'abc'$"),
+		(skd_llc('--bogus', sbc, '-o', NULL, fails=True),
+			r"^--bogus: unknown option$"),
+		(skd_llc('--opt=1', sbc, '-o', NULL, fails=True),
+			r"^--opt: does not take a value$"),
+		(skd_llc('--target', sbc, '-o', NULL, fails=True),
+			r"^--target: missing value$"),
+		(skd_llc('--profile=', sbc, '-o', NULL, fails=True),
+			r"^--profile: empty value$"),
+	):
+		bad = expect(result)
+		bad.has(pattern)
+		bad.lacks(r'^usage:')
 
 
 # Builtins written as functions in std are generated for every target with std linked in.
@@ -1887,6 +2295,200 @@ def es_reals():
 	es = expect(skd_llc('--es', '--entry=reals', program, '-o', '-'))
 	es.has(r'^#extension GL_OES_gpu_shader5 : require')
 	es.has(r'precise ')
+
+
+@test
+def width_extensions():
+	wide = compile('lower-widths', name='wide')
+	narrow = compile('lower-narrow', name='narrow')
+	shaders = []
+	for name, sbc, entry, flags, want in (
+		('int64.comp', wide, 'wide', ('--gl-arb-gpu-shader-int64',),
+			r'^#extension GL_ARB_gpu_shader_int64 : require'),
+		('nv5.comp', wide, 'narrow', ('--gl-nv-gpu-shader5',),
+			r'^#extension GL_NV_gpu_shader5 : require'),
+		('amd16.comp', narrow, 'narrow',
+			('--gl-amd-gpu-shader-int16', '--gl-amd-gpu-shader-half-float',
+				'--gl-shader-trinary-minmax'),
+			r'^#extension GL_AMD_gpu_shader_int16 : require'),
+	):
+		out = work(name)
+		skd_llc('--target=glsl', '--entry=' + entry, *flags, sbc, '-o', out)
+		text = expect(Path(out).read_text())
+		text.has(want)
+		text.lacks(r'GL_EXT_shader_explicit_arithmetic_types')
+		if name == 'amd16.comp':
+			text.has(r'^#extension GL_AMD_gpu_shader_half_float : require')
+			text.has(r'\bmin3\(')
+		shaders.append(out)
+	glslang(shaders)
+	if found('spirv-val') and found('spirv-dis'):
+		for entry in ('wide', 'narrow'):
+			out = spirv(work(entry + '.fn2.spv'), 'vulkan1.3', '--vk-shader-integer-functions2',
+				'--entry=' + entry, wide)
+			dis = expect(spirv_dis(out))
+			dis.has(r'OpUCountLeadingZerosINTEL')
+			dis.has(r'OpUCountTrailingZerosINTEL')
+			dis.lacks(r'Find[ISU][ML]sb')
+
+
+@test
+def spirv_replicated():
+	if not found('spirv-val') or not found('spirv-dis'):
+		return
+	sbc = compile('spirv-replicated', '--opt', name='rep')
+	out = spirv(work('replicated.spv'), 'vulkan1.3', '--vk-shader-replicated-composites',
+		'--entry=main', sbc)
+	dis = expect(spirv_dis(out))
+	dis.has(r'OpCapability ReplicatedCompositesEXT')
+	dis.has(r'OpExtension "SPV_EXT_replicated_composites"')
+	dis.has(r'OpConstantNull %_arr_float_uint_70000')
+	dis.has(r'OpConstantCompositeReplicateEXT %_arr_float_uint_70000')
+	dis.has(r'OpCompositeConstructReplicateEXT')
+	plain = spirv(work('nulls.spv'), 'vulkan1.3', '--entry=nulls', sbc)
+	plain_dis = expect(spirv_dis(plain))
+	plain_dis.has(r'OpConstantNull %_arr_float_uint_70000')
+	plain_dis.lacks(r'ReplicatedCompositesEXT')
+	packed = spirv(work('packed.spv'), 'vulkan1.3', '--vk-shader-constant-data',
+		'--entry=packed', sbc)
+	packed_dis = expect(spirv_dis(packed))
+	packed_dis.has(r'OpCapability ConstantDataKHR')
+	packed_dis.has(r'OpExtension "SPV_KHR_constant_data"')
+	packed_dis.count(r'OpConstantDataKHR ', 4)
+	packed_dis.lacks(r'OpConstantComposite ')
+
+
+@test
+def invariant():
+	for opt in RAW_AND_OPT:
+		sbc = compile('invariant', *opt, name='opt' if opt else 'raw')
+		ir = expect(skd_dis(sbc, '-o', '-'))
+		ir.has(r'builtin position invariant')
+		ir.has(r'builtin clip_distance invariant')
+		ir.has(r'location 0 invariant')
+		ir.has(r'location 1 Flat invariant')
+		ir.lacks(r'location 2 .*invariant')
+
+		glsl = expect(skd_llc('--target=glsl', '--entry=project', sbc, '-o', '-'))
+		glsl.has(r'^invariant gl_Position;$')
+		glsl.has(r'^invariant out float gl_ClipDistance\[2\];$')
+		glsl.has(r'^layout\(location = 0\) invariant out vec2 out_0;$')
+		glsl.has(r'^layout\(location = 1\) invariant flat out int out_1;$')
+		glsl.has(r'^layout\(location = 2\) out vec2 out_2;$')
+		glsl.has(r'\bprecise ')
+		path = work('invariant.vert')
+		skd_llc('--target=glsl', '--entry=project', sbc, '-o', path)
+		glslang([path])
+
+		for env in ('vulkan1.0', 'vulkan1.3', 'opengl4.5'):
+			spv = spirv(work('invariant.%s.spv' % env), env, '--entry=project', sbc)
+			if found('spirv-dis'):
+				dis = expect(run(['spirv-dis', spv]))
+				dis.has(r'OpMemberDecorate %\S+ 0 Invariant')
+				dis.has(r'OpMemberDecorate %\S+ 1 Invariant')
+				dis.count(r'OpDecorate %\S+ Invariant', 2)
+
+		if found('llvm-dis'):
+			air = expect(air_module(work('invariant.metallib'), 'project', sbc))
+			air.has(r'!"air\.position", !"air\.invariant"')
+			air.lacks(r'!"air\.vertex_output", [^}]*!"air\.invariant"')
+			air.has(r'fmul <4 x float>')
+			air.has(r'fmul <2 x float>')
+			if opt:
+				air.has(r'call <2 x float> @air\.fma\.v2f32')
+			else:
+				air.has(r'fmul reassoc arcp contract <2 x float>')
+
+		dx = dxil(work('invariant.dxil'), '--entry=project', sbc)
+		dumped = dxc_dump(dx)
+		if dumped:
+			dx_ir = expect(dumped)
+			dx_ir.has(r'fmul <4 x float>')
+			dx_ir.has(r'fmul <2 x float>')
+			if opt:
+				dx_ir.has(r'dx\.op\.tertiary\.f32\(i32 46,')
+			else:
+				dx_ir.has(r'fmul arcp <2 x float>')
+
+
+@test
+def image_formats():
+	sbc = compile('image-formats', '--opt', name='image-formats')
+	ir = expect(skd_dis(sbc, '-o', '-'))
+	ir.has(r'bound image 0 rgba16f')
+	ir.has(r'bound image 3 r11f_g11f_b10f')
+	ir.has(r'bound image 4 rgb10_a2\b')
+	ir.has(r'bound image 5 rgb10_a2ui')
+
+	shaders = []
+	core_glsl = skd_llc('--target=glsl', '--entry=core', sbc, '-o', '-').text
+	expect(core_glsl).lacks(r'GL_EXT_shader_image_load_formatted')
+	expect(core_glsl).has(r'layout\(binding = 0, rgba16f\) uniform readonly image2D image_0;')
+	expect(core_glsl).has(r'layout\(binding = 1, rgba8\) uniform writeonly image2D image_1;')
+	expect(core_glsl).has(r'layout\(binding = 5, r32f\) uniform image2D image_5;')
+	expect(core_glsl).has(r'layout\(binding = 6, r32ui\) uniform uimage2D image_6;')
+	shaders.append(write('image-formats.core.comp', core_glsl))
+
+	core_es = skd_llc('--target=glsl', '--es', '--entry=core', sbc, '-o', '-').text
+	expect(core_es).has(r'layout\(binding = 0, rgba16f\) uniform readonly highp image2D image_0;')
+	expect(core_es).has(r'layout\(binding = 5, r32f\) uniform highp image2D image_5;')
+	shaders.append(write('image-formats.core.es.comp', core_es))
+
+	ext_glsl = skd_llc('--target=glsl', '--entry=extended', sbc, '-o', '-').text
+	expect(ext_glsl).lacks(r'GL_EXT_shader_image_load_formatted')
+	expect(ext_glsl).has(r'layout\(binding = 0, rg16f\)')
+	expect(ext_glsl).has(r'layout\(binding = 1, r16\)')
+	expect(ext_glsl).has(r'layout\(binding = 2, rgba16_snorm\)')
+	expect(ext_glsl).has(r'layout\(binding = 3, r11f_g11f_b10f\)')
+	expect(ext_glsl).has(r'layout\(binding = 4, rgb10_a2\)')
+	expect(ext_glsl).has(r'layout\(binding = 5, rgb10_a2ui\)')
+	expect(ext_glsl).has(r'layout\(binding = 6, rg16i\)')
+	expect(ext_glsl).has(r'layout\(binding = 7, r8ui\)')
+	shaders.append(write('image-formats.ext.comp', ext_glsl))
+
+	unfmt_glsl = skd_llc('--target=glsl', '--entry=unformatted', sbc, '-o', '-').text
+	expect(unfmt_glsl).has(r'#extension GL_EXT_shader_image_load_formatted : require')
+	expect(unfmt_glsl).has(r'layout\(binding = 0\) uniform readonly image2D image_0;')
+	expect(unfmt_glsl).has(r'layout\(binding = 1\) uniform writeonly image2D image_1;')
+	shaders.append(write('image-formats.unfmt.comp', unfmt_glsl))
+	glslang(shaders)
+
+	# GLSL ES refusals for extended formats, unformatted reads, and non-r32 read-write images.
+	expect(skd_llc('--target=glsl', '--es', '--entry=extended', sbc, fails=True).err).has(
+		r"GLSL ES does not support image format 'rg16f'")
+	expect(skd_llc('--target=glsl', '--es', '--entry=unformatted', sbc, fails=True).err).has(
+		r'GLSL ES cannot read an image that has no format')
+	expect(skd_llc('--target=glsl', '--es', '--entry=rw_rgba', sbc, fails=True).err).has(
+		r"GLSL ES cannot read and write an image of format 'rgba16f'")
+
+	# SPIR-V capabilities and image formats across Vulkan and OpenGL environments.
+	for env in ('vulkan1.0', 'vulkan1.3', 'opengl4.5'):
+		spv_core = spirv(work('fmt-core.%s.spv' % env), env, '--entry=core', sbc)
+		spv_ext = spirv(work('fmt-ext.%s.spv' % env), env, '--entry=extended', sbc)
+		spv_unfmt = spirv(work('fmt-unfmt.%s.spv' % env), env, '--entry=unformatted', sbc)
+		if found('spirv-dis'):
+			dis = expect(run(['spirv-dis', spv_core]))
+			dis.lacks(r'OpCapability StorageImage(ExtendedFormats|ReadWithoutFormat|WriteWithoutFormat)')
+			dis.has(r'OpTypeImage .* Rgba16f')
+			dis.has(r'OpTypeImage .* R32ui')
+			dis_ext = expect(run(['spirv-dis', spv_ext]))
+			dis_ext.has(r'OpCapability StorageImageExtendedFormats')
+			dis_ext.lacks(r'OpCapability StorageImage(Read|Write)WithoutFormat')
+			dis_ext.has(r'OpTypeImage .* R11fG11fB10f')
+			dis_ext.has(r'OpTypeImage .* Rgb10A2\b')
+			dis_ext.has(r'OpTypeImage .* Rgb10a2ui')
+			dis_unfmt = expect(run(['spirv-dis', spv_unfmt]))
+			dis_unfmt.has(r'OpCapability StorageImageReadWithoutFormat')
+			dis_unfmt.has(r'OpCapability StorageImageWriteWithoutFormat')
+			dis_unfmt.lacks(r'OpCapability StorageImageExtendedFormats')
+
+	# AIR and DXIL accept formatted and unformatted images, and all targets reject non-r32 atomics.
+	for entry in ('core', 'extended', 'unformatted'):
+		dxil(work('fmt-%s.dxil' % entry), '--entry=' + entry, sbc)
+		skd_llc('--target=air', '--entry=' + entry, sbc, '-o', work('fmt-%s.metallib' % entry))
+	for target in ('glsl', 'spirv', 'air', 'dxil'):
+		expect(skd_llc('--target=' + target, '--entry=bad_atomic', sbc, fails=True).err).has(
+			r"image atomics cannot use format 'rgba32ui'")
 
 
 # Check every nesting limit in the compiler and the language server. Release builds run on the 2 MiB
@@ -1988,6 +2590,9 @@ COLUMNS = values('''
 DXIL_BOOLS = repeat('96 69 8 49 2 3 162 131', 8)
 BOOLS = repeat('40 14 40 30 98 71 114 71', 8)
 BITFIELDS = values('188 84 61455 22136 242 92 120 0 1 376 85')
+WIDTHS = values('''
+	-1 0 32 63 -1 0 32 63 -1 -1 0 62 3164 633264 643200 15 7 7 3 3 3 15 7 7
+''')
 BYTES = values('''
 	0 255 230 255 0 0 0 254 5 255 255 255 0 239 74 254
 	0 135 115 128 0 136 115 128 0 15 46 0 5 14 45 0
@@ -2300,6 +2905,12 @@ def narrow():
 def bitfields():
 	compute('lower-bitfields', 'vk', 'dx', expect=BITFIELDS)
 	compute('lower-bitfields', 'vk', '--vk-maintenance9', expect=BITFIELDS)
+
+
+@gpu
+def widths():
+	compute('lower-widths', 'vk', 'dx', expect=WIDTHS)
+	compute('lower-widths', 'vk', '--vk-maintenance9', expect=WIDTHS)
 
 
 # Bools narrower than 32 bits are stored as bytes and shorts in buffers and run in Vulkan alone.

@@ -25,7 +25,6 @@ typedef struct BTOASTRef      BTOASTRef;
 typedef struct BTOASTDecl     BTOASTDecl;
 typedef struct BTOASTPart     BTOASTPart;
 typedef struct BTOAST         BTOAST;
-typedef struct BTOParser      BTOParser;
 typedef SKDSlice(BTOASTNode*) BTOASTNodes;
 
 enum BTOASTKind {
@@ -57,6 +56,39 @@ enum BTOBracket {
 	BTO_BRACKET_TEXTURE
 };
 typedef enum BTOBracket BTOBracket;
+
+enum BTOChannels {
+	BTO_CHANNELS_NONE,
+	BTO_CHANNELS_R,
+	BTO_CHANNELS_RG,
+	BTO_CHANNELS_RGBA,
+	BTO_CHANNELS_R11G11B10,
+	BTO_CHANNELS_RGB10A2,
+	BTO_CHANNELS_COUNT
+};
+typedef enum BTOChannels BTOChannels;
+
+enum BTOEncoding {
+	BTO_ENCODING_F32,
+	BTO_ENCODING_F16,
+	BTO_ENCODING_I32,
+	BTO_ENCODING_I16,
+	BTO_ENCODING_I8,
+	BTO_ENCODING_U32,
+	BTO_ENCODING_U16,
+	BTO_ENCODING_U8,
+	BTO_ENCODING_UNORM16,
+	BTO_ENCODING_UNORM8,
+	BTO_ENCODING_SNORM16,
+	BTO_ENCODING_SNORM8,
+	BTO_ENCODING_COUNT
+};
+typedef enum BTOEncoding BTOEncoding;
+
+SKD_API extern const SKDString BTO_AST_CHANNELS[];
+SKD_API extern const SKDString BTO_AST_ENCODINGS[];
+SKD_API SKDIRFormat bto_ast_image_format(BTOChannels channels, BTOEncoding encoding,
+                                         SKDScalarKind texel);
 
 enum BTOASTClass {
 	BTO_AST_CLASS_NODE,
@@ -243,7 +275,7 @@ SKD_INLINE SKDBool bto_ast_is_const_param(const BTOASTNode* node) {
 SKD_INLINE SKDBool bto_ast_per_instance(const BTOASTNode* node) {
 	return node->kind == BTO_AST_CONST && (node->count != 0 || node->op == BTO_TOKEN_FOR)
 	    && !node->constant && node->resolved
-	    && node->resolved->kind != SKD_TYPE_KIND_SIGNATURE
+	    && node->resolved->kind != SKD_TYPE_KIND_SIG
 	    && node->resolved->kind != SKD_TYPE_KIND_POISON;
 }
 
@@ -252,7 +284,7 @@ SKD_INLINE SKDBool bto_ast_is_feature(const BTOASTNode* node) {
 }
 
 SKD_INLINE SKDBool bto_ast_templated(const BTOASTNode* fn) {
-	return skd_type_is_generic(fn->resolved) || skd_type_takes_functions(fn->resolved);
+	return skd_type_is_generic(fn->resolved) || skd_type_takes_fns(fn->resolved);
 }
 
 SKD_INLINE SKDLength bto_ast_count_parts(const BTOASTNode* item) {
@@ -309,7 +341,7 @@ SKD_INLINE SKDBool bto_ast_is_texel(const BTOASTNode* node) {
 	const SKDType* const image = node->kind == BTO_AST_INDEX
 		? skd_type_nonref(bto_ast_child(node, 0)->resolved)
 		: SKD_NULLPTR;
-	return image && image->kind == SKD_TYPE_KIND_IMAGE && !image->as.image.layered;
+	return image && image->kind == SKD_TYPE_KIND_IMAGE && !skd_type_is_layered(image);
 }
 
 SKD_INLINE SKDBool bto_ast_is_sample(const BTOASTNode* node) {
@@ -317,7 +349,7 @@ SKD_INLINE SKDBool bto_ast_is_sample(const BTOASTNode* node) {
 		? bto_ast_child(node, 0)
 		: SKD_NULLPTR;
 	return texel && bto_ast_is_texel(texel)
-	    && skd_type_nonref(bto_ast_child(texel, 0)->resolved)->as.image.multisampled;
+	    && skd_type_is_multisampled(skd_type_nonref(bto_ast_child(texel, 0)->resolved));
 }
 
 SKD_INLINE SKDBool bto_ast_is_placeholder(const BTOASTNode* binding) {
@@ -344,10 +376,8 @@ SKD_INLINE SKDBool bto_ast_is_for_in(const BTOASTNode* loop) {
 }
 
 SKD_INLINE SKDBool bto_ast_is_for_in_keys(const BTOASTNode* loop) {
-	const BTOASTNode* const source = bto_ast_child(loop, 1);
-	const SKDType* const type = source->resolved;
-	return source->kind == BTO_AST_RANGE || type->kind == SKD_TYPE_KIND_ENUM
-	    || type->kind == SKD_TYPE_KIND_DOMAIN;
+	const SKDType* const type = bto_ast_child(loop, 1)->resolved;
+	return type->kind == SKD_TYPE_KIND_ENUM || type->kind == SKD_TYPE_KIND_DOMAIN;
 }
 
 SKD_INLINE BTOASTNodes bto_ast_attrs(const BTOASTNode* node) {
@@ -376,32 +406,19 @@ SKD_INLINE SKDUint8 bto_ast_stage(const BTOASTNode* fn) {
 #define BTO_AST_TAG(scope, stages) ((SKDUint32)(scope) | (SKDUint32)(stages) << 8)
 
 struct BTOAST {
-	SKDArena    arena;    // backed by the context's system allocator
-	SKDString   name;
-	SKDString   path;
-	SKDString   source;
-	SKDLines    lines;    // backed by BTOAST::arena
-	SKDDigest   hash;
-	BTOASTNode* root;
-	BTOASTNodes imported; // nodes made by sema for exports of the imports
-	SKDBool     failed;
-};
-
-struct BTOParser {
-	SKDContext*                          ctx;
-	SKDStatus                            status;
-	BTOAST*                              ast;
-	BTOLexer                             lexer;
-	SKDArray(BTOToken, BTO_PARSE_TOKENS) tokens;
-	SKDLength                            next;
-	BTOToken                             token; // reads as the end of the input while the parser unwinds
-	BTOToken                             held;  // the real token while the parser unwinds
-	SKDUint32                            depth;
-	SKDUint32                            peak;
-	SKDLength                            open;
-	SKDBool                              header;
-	SKDBool                              unwinding;
-	SKDLocation                          last;
+	SKDArena                                      arena;    // backed by the context's system allocator
+	SKDTypeTable                                  types;    // backed by BTOAST::arena
+	SKDString                                     name;     // file name
+	SKDString                                     path;     // resolved file path
+	SKDString                                     module;   // module name from 'module foo;', or empty
+	SKDString                                     source;
+	SKDLines                                      lines;    // backed by BTOAST::arena
+	SKDDigest                                     hash;
+	BTOASTNode*                                   root;
+	BTOASTNodes                                   imported; // nodes made by sema for exports of the imports
+	SKDIRNames                                    imports;  // imported module names, backed by BTOAST::arena
+	SKDMap(const BTOASTNode*, const BTOASTNode**) provided; // with-providers per call, backed by BTOAST::arena
+	SKDBool                                       failed;
 };
 
 SKD_API void bto_ast_mark_attrs(BTOASTNode* node);
@@ -455,10 +472,13 @@ SKD_API void bto_ast_init(BTOAST* ast, SKDContext* ctx);
 SKD_API SKDBool bto_ast_new(SKDContext* ctx, BTOAST* ast, BTOASTKind kind, SKDLocation loc,
                             BTOASTNode* const* children, SKDLength count, SKDLength spare,
                             BTOASTNode** result);
+SKD_API void bto_ast_provide(BTOAST* ast, SKDContext* ctx, const BTOASTNode* call,
+                             const BTOASTNode* const* providers, SKDLength count);
+SKD_API const BTOASTNode* const* bto_ast_providers(const BTOAST* ast, const BTOASTNode* call);
 SKD_API void bto_ast_fini(BTOAST* ast);
 
-SKD_API void bto_parse_init(BTOParser* parser, BTOAST* ast);
-SKD_API SKDStatus bto_parse(BTOParser* parser, SKDString name, SKDString source, SKDContext* ctx);
+// Syntax-only parse into an uninitialized 'ast' without running semantic analysis.
+SKD_API SKDStatus bto_parse_syntax(SKDString name, SKDString source, BTOAST* ast, SKDContext* ctx);
 
 SKD_API void bto_ast_print(SKDStream* stream, const BTOAST* ast);
 SKD_API SKDDiagnostic bto_ast_diagnostic(const BTOAST* ast, SKDStatus status, SKDLocation loc);

@@ -51,7 +51,8 @@ typedef SKDSlice(SKDIRGlobal*)             SKDIRGlobals;
 typedef SKDSlice(const SKDIRModule* const) SKDIRModules;
 
 typedef SKDBool (*SKDIRVisit)(void* udata, SKDIRInst* inst);
-typedef SKDDiagnostic (*SKDIRLocate)(const void* udata, SKDLocation at);
+typedef SKDDiagnostic (*SKDIRLocateFn)(const void* udata, SKDLocation at);
+typedef SKDConstClosure(SKDIRLocateFn) SKDIRLocate;
 
 enum SKDIROpcode {
 #define SKD(name, ...) SKD_IR_##name,
@@ -371,6 +372,33 @@ enum SKDIRStorage {
 };
 typedef enum SKDIRStorage SKDIRStorage;
 
+enum SKDIRFormat {
+#define SKD(name, ...) SKD_IR_FORMAT_##name,
+#include "tab/ir_format.inl"
+	SKD_IR_FORMAT_COUNT
+};
+typedef enum SKDIRFormat SKDIRFormat;
+
+enum SKDIRFormatAPI {
+	SKD_IR_FORMAT_GLSL  = 1u << 0,
+	SKD_IR_FORMAT_ES    = 1u << 1,
+	SKD_IR_FORMAT_SPIRV = 1u << 2,
+	SKD_IR_FORMAT_AIR   = 1u << 3,
+	SKD_IR_FORMAT_DXIL  = 1u << 4,
+	SKD_IR_FORMAT_NO_ES = SKD_IR_FORMAT_GLSL | SKD_IR_FORMAT_SPIRV | SKD_IR_FORMAT_AIR
+	                    | SKD_IR_FORMAT_DXIL,
+	SKD_IR_FORMAT_ALL   = SKD_IR_FORMAT_NO_ES | SKD_IR_FORMAT_ES
+};
+
+typedef struct SKDIRFormatRow SKDIRFormatRow;
+
+struct SKDIRFormatRow {
+	SKDString     name;
+	SKDScalarKind kind;
+	SKDBool       extended;
+	SKDUint8      apis;
+};
+
 typedef SKDUint32 SKDIRValue;
 typedef SKDSlice(SKDIRValue) SKDIRValues;
 typedef const SKDType* (*SKDIRTypeOf)(const void* udata, SKDIRValue value);
@@ -461,12 +489,18 @@ struct SKDIROperand {
 
 SKD_API extern const SKDIROperand SKD_IR_NONE;
 
+enum {
+	SKD_IR_BIND_INDEX        = 1u << 0,
+	SKD_IR_BIND_INVARIANT    = 1u << 1,
+	SKD_IR_BIND_FORMAT_SHIFT = 2
+};
+
 struct SKDIRBinding {
 	SKDUint32 number;
 	SKDUint8  kind;
 	SKDUint8  interpolate;
-	SKDUint8  index;
 	SKDUint8  sampling;
+	SKDUint8  flags; // SKD_IR_BIND_INDEX, SKD_IR_BIND_INVARIANT, or SKDIRFormat << 2 on images
 };
 
 struct SKDIRBindCounts {
@@ -496,7 +530,8 @@ enum SKDIRSymbolKind {
 	SKD_IR_SYMBOL_COUNT
 };
 typedef enum SKDIRSymbolKind SKDIRSymbolKind;
-typedef SKDUint32 (*SKDIRRemap)(void* udata, SKDIRSymbolKind kind, SKDUint32 id);
+typedef SKDUint32 (*SKDIRRemapFn)(void* udata, SKDIRSymbolKind kind, SKDUint32 id);
+typedef SKDClosure(SKDIRRemapFn) SKDIRRemap;
 
 #define SKD_IR_SYMBOL_PACK(kind, id) ((SKDUint32)(id) << 2 | (kind))
 #define SKD_IR_SYMBOL_KIND(value)    ((SKDIRSymbolKind)((value) & 3))
@@ -511,9 +546,10 @@ struct SKDIRSymbol {
 };
 
 struct SKDIRSymbolTable {
-	SKDTable    by_name;
-	const void* buffers[SKD_IR_SYMBOL_COUNT];
-	SKDLength   lengths[SKD_IR_SYMBOL_COUNT];
+	SKDTable          by_name;
+	SKDVec(SKDUint32) next[SKD_IR_SYMBOL_COUNT]; // same-(kind, name) chain: 0 = end, else id + 1
+	const void*       buffers[SKD_IR_SYMBOL_COUNT];
+	SKDLength         lengths[SKD_IR_SYMBOL_COUNT];
 };
 
 enum SKDIRPassEffect {
@@ -656,7 +692,6 @@ struct SKDIRBuilder {
 	SKDVec(SKDIRAlias)     aliases;
 	SKDIRInsertion         insertion;
 	SKDStatus              status;                 // builds are no-ops once it is not OK
-	SKDType                none_type;              // type for no value
 	SKDIRBlock             none_block;
 	SKDIRFunction          none_function;
 	SKDIRGlobal            none_global;
@@ -835,6 +870,30 @@ SKD_INLINE SKDIRInst* skd_ir_value_def(const SKDIRFunction* fn, SKDIRValue value
 }
 
 // Where each kind is numbered apart, as registers in Direct3D 12 and bindings in OpenGL.
+SKD_INLINE SKDUint8 skd_ir_bind_index(SKDIRBinding binding) {
+	return (SKDUint8)(binding.flags & SKD_IR_BIND_INDEX);
+}
+
+SKD_INLINE SKDBool skd_ir_bind_invariant(SKDIRBinding binding) {
+	return (binding.flags & SKD_IR_BIND_INVARIANT) != 0;
+}
+
+SKD_INLINE SKDIRFormat skd_ir_bind_format(SKDIRBinding binding) {
+	return (SKDIRFormat)(binding.flags >> SKD_IR_BIND_FORMAT_SHIFT);
+}
+
+SKD_INLINE SKDBool skd_ir_format_is_atomic(SKDIRFormat format) {
+	return format == SKD_IR_FORMAT_NONE || format == SKD_IR_FORMAT_R_F32
+	    || format == SKD_IR_FORMAT_R_I32 || format == SKD_IR_FORMAT_R_U32;
+}
+
+SKD_INLINE SKDIRFormat skd_ir_format_atomic(SKDScalarKind kind) {
+	static const SKDUint8 FORMATS[] = {
+		SKD_IR_FORMAT_NONE, SKD_IR_FORMAT_R_I32, SKD_IR_FORMAT_R_U32, SKD_IR_FORMAT_R_F32
+	};
+	return (SKDIRFormat)FORMATS[kind];
+}
+
 SKD_INLINE SKDUint64 skd_ir_bind_register(SKDIRBindCounts counts, SKDIRBinding binding) {
 	const SKDBool constant = binding.kind == SKD_IR_BIND_CONSTANT || binding.kind == SKD_IR_BIND_HEAP;
 	return binding.number + (constant ? counts.immediates : 0);
@@ -894,6 +953,7 @@ SKD_API SKDBool skd_ir_is_scan(SKDUint32 opcode);
 SKD_API SKDLength skd_ir_find_invalid_operand(SKDUint32 opcode, SKDIRValues operands);
 SKD_API SKDUint64 skd_ir_identity(SKDUint32 opcode, SKDScalarType scalar);
 SKD_API SKDLength skd_ir_image_mask(SKDUint32 opcode);
+SKD_API SKDLength skd_ir_image_layout(SKDUint32 opcode, SKDUint32 bits, SKDLength* positions);
 SKD_API SKDLength skd_ir_image_operand(const SKDIRInst* inst, SKDIRImageOperand bit);
 
 SKD_API SKDLength skd_ir_inst_size(const SKDIRInst* inst);
@@ -911,6 +971,8 @@ SKD_API SKDBool skd_ir_stage_find(SKDString name, SKDIRStage* stage);
 SKD_API const SKDIRContextRow* skd_ir_context_row(SKDIRContext context);
 SKD_API const SKDIRBuiltinRow* skd_ir_builtin_row(SKDIRBuiltin builtin);
 SKD_API const SKDIRBindRow* skd_ir_bind_row(SKDIRBind kind);
+SKD_API const SKDIRFormatRow* skd_ir_format_row(SKDIRFormat format);
+SKD_API SKDBool skd_ir_format_fits(SKDIRFormat format, const SKDType* type);
 SKD_API SKDBool skd_ir_context_fits(SKDIRContext context, const SKDType* type);
 SKD_API SKDBool skd_ir_builtin_fits(SKDIRBuiltin builtin, const SKDType* type);
 SKD_API SKDBool skd_ir_bind_is_buffer(SKDIRBind kind);
@@ -928,6 +990,13 @@ SKD_API void skd_ir_handles(const SKDIRModule* module, const SKDIRFunction* fn, 
                             SKDContext* ctx);
 SKD_API SKDIRValue skd_ir_trace(const SKDIRFunction* function, SKDIRValue value,
                                 const SKDIROpcode* through, SKDLength count);
+// Return a scratch bitset marking every value in 'fn' that contributes to an invariant vertex
+// output, or an empty bitset when 'fn' has none. Release with skd_release_scratch_bitset.
+SKD_API SKDBitset skd_ir_invariant_values(const SKDIRFunction* fn, SKDContext* ctx);
+
+SKD_INLINE SKDBool skd_ir_is_invariant(const SKDBitset* invariant, SKDIRValue value) {
+	return value < skd_bitset_length(invariant) && skd_bitset_test(invariant, value);
+}
 SKD_API SKDIRValue skd_ir_handle_root(const SKDIRFunction* fn, SKDIRValue pointer);
 SKD_API const SKDIRInst* skd_ir_image_source(const SKDIRFunction* fn, SKDIRValue image);
 SKD_API void skd_ir_mark_sample(const SKDIRFunction* fn, const SKDIRInst* inst, SKDUint8* marks);
@@ -1104,6 +1173,8 @@ SKD_API SKDIROperand skd_ir_build_typed(SKDIRBuilder* builder, SKDIROpcode opcod
                                         const SKDIROperand* operands, SKDUint32 count);
 SKD_API SKDIROperand skd_ir_build_literal(SKDIRBuilder* builder, const SKDType* type,
                                           SKDUint64 imm);
+SKD_API SKDIROperand skd_ir_build_stored_address(SKDIRBuilder* builder, const SKDType* type,
+                                                 const SKDUint64* values, SKDLength* at);
 SKD_API SKDIROperand skd_ir_build_folded(SKDIRBuilder* builder, const SKDType* type,
                                          const SKDUint64* values, SKDLength* at);
 #define SKD(name, text, kind, bits, ctype, ...) \
@@ -1137,10 +1208,6 @@ struct SKDIRFeature {
 
 typedef SKDSlice(const SKDIRFeature) SKDIRFeatures;
 
-SKD_API SKDStatus skd_ir_instantiate(SKDIRModule* module, SKDIRFeatures features,
-                                     const SKDEvalOptions* options, SKDContext* ctx,
-                                     SKDIRLocate locate, const void* udata);
-
 struct SKDIREditor {
 	SKDIRModule*           module;
 	SKDContext*            ctx;                    // The context for this editor
@@ -1151,7 +1218,6 @@ struct SKDIREditor {
 	SKDVec(SKDIREdit)      edits;                  // backed by a scratch arena of the context
 	SKDStatus              status;                 // edits are no-ops once it is not OK
 	SKDBool                rewritten;
-	SKDType                none_type;
 	SKDIRValueInfo         none_info;
 	SKDIRBlock             none_block;
 	SKDUint32              none[SKD_IR_NONE_SIZE]; // instruction returned by edits after a failure
@@ -1187,7 +1253,6 @@ struct SKDIRCopy {
 	SKDTypeCloner*     types;
 	SKDString          prefix;
 	SKDIRRemap         remap;
-	void*              udata;
 };
 
 void skd_ir_compact(SKDContext* ctx, SKDIRFunction* function, const SKDAllocator* scratch);

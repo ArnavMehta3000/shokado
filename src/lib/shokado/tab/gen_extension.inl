@@ -7,6 +7,10 @@
 
 SKD(NONE,                "",                                              0, "",                                     1,    0,   "GLSL.std.450")
 SKD(EXPLICIT_TYPES,      "GL_EXT_shader_explicit_arithmetic_types",       0, "",                                     1,    0,   "")
+SKD(INT64,               "GL_ARB_gpu_shader_int64",                       0, "",                                     1,    0,   "")
+SKD(NV_SHADER5,          "GL_NV_gpu_shader5",                             0, "",                                     1,    0,   "")
+SKD(AMD_INT16,           "GL_AMD_gpu_shader_int16",                       0, "",                                     1,    0,   "")
+SKD(AMD_HALF_FLOAT,      "GL_AMD_gpu_shader_half_float",                  0, "",                                     1,    0,   "")
 SKD(SUBGROUP,            "GL_KHR_shader_subgroup_basic",                  0, "",                                     61,   0,   "")
 SKD(BINDLESS,            "GL_ARB_bindless_texture",                       0, "SPV_NV_bindless_texture",              5390, 0,   "")
 SKD(SPARSE,              "GL_ARB_sparse_texture2",                        0, "",                                     41,   0,   "")
@@ -66,5 +70,7 @@ SKD(SAMPLE_RATE,         "GL_OES_sample_variables",                       1, "",
 SKD(SAMPLE_MASK,         "GL_OES_sample_variables",                       1, "",                                     1,    0,   "")
 SKD(SAMPLE_INTERPOLATE,  "GL_OES_shader_multisample_interpolation",       1, "",                                     35,   0,   "")
 SKD(CONSERVATIVE_DEPTH,  "GL_EXT_conservative_depth",                     1, "",                                     1,    0,   "")
+SKD(REPLICATED,          "",                                              0, "SPV_EXT_replicated_composites",        6024, 0,   "")
+SKD(CONSTANT_DATA,       "",                                              0, "SPV_KHR_constant_data",                5146, 0,   "")
 
 #undef SKD

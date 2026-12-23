@@ -108,14 +108,14 @@ const SKDType* skd_ir_callee_type(const SKDIRModule* module, const SKDIRFunction
 // Parameters of function type are not passed as operands. Const parameters are passed in calls
 // through a function parameter and are left to the instance in calls to a template.
 SKDBool skd_ir_is_passed(const SKDType* callee, SKDLength param) {
-	const SKDType* const signature = skd_type_signature(callee);
-	return !skd_type_is_function(skd_slice_load(skd_type_params(signature), param))
+	const SKDType* const signature = skd_type_sig(callee);
+	return !skd_type_is_fn(skd_slice_load(skd_type_params(signature), param))
 	    && (callee->kind == SKD_TYPE_KIND_PARAM || !skd_type_is_const_param_at(signature, param));
 }
 
 // Every parameter is passed in calls to concrete functions since they have no static parameters.
 static SKDLength skd_ir_call_param(SKDUint32 opcode, const SKDType* callee, SKDLength operand) {
-	const SKDTypes params = skd_type_params(skd_type_signature(callee));
+	const SKDTypes params = skd_type_params(skd_type_sig(callee));
 	SKDLength n_operands = 0;
 	if (opcode == SKD_IR_CALL) {
 		return operand - 1 < skd_slice_length(params) ? operand - 1 : SKD_LENGTH_MAX;
@@ -133,7 +133,7 @@ static SKDLength skd_ir_call_param(SKDUint32 opcode, const SKDType* callee, SKDL
 }
 
 SKDLength skd_ir_call_operands(SKDUint32 opcode, const SKDType* callee) {
-	const SKDTypes params = skd_type_params(skd_type_signature(callee));
+	const SKDTypes params = skd_type_params(skd_type_sig(callee));
 	SKDLength n_operands = 0;
 	if (opcode == SKD_IR_CALL) {
 		return skd_slice_length(params);
@@ -149,9 +149,9 @@ SKDUint32 skd_ir_result_count(const SKDIRModule* module, const SKDIRFunction* fu
 {
 	const SKDUint32 opcode = skd_ir_opcode(inst);
 	const SKDType* const callee = opcode == SKD_IR_CALL || opcode == SKD_IR_CALL_CONST
-		? skd_type_signature(skd_ir_callee_type(module, function, inst))
+		? skd_type_sig(skd_ir_callee_type(module, function, inst))
 		: SKD_NULLPTR;
-	return callee && callee->kind == SKD_TYPE_KIND_SIGNATURE
+	return callee && callee->kind == SKD_TYPE_KIND_SIG
 		? (SKDUint32)skd_slice_length(skd_type_results(callee))
 		: SKD_IR_OPCODES[opcode].results;
 }
@@ -254,7 +254,7 @@ SKDBool skd_ir_is_masked(SKDUint32 opcode) {
 }
 
 static SKDUint32 skd_ir_operand_bit(const SKDType* param, SKDBool masked) {
-	return masked && param->kind == SKD_TYPE_KIND_STRUCT ? param->as.structure.operand : 0;
+	return masked && param->kind == SKD_TYPE_KIND_STRUCT ? skd_type_as_struct(param)->operand : 0;
 }
 
 static void skd_ir_push_arg_operand(SKDIRArgOperand* operands, SKDLength* count,
@@ -383,6 +383,17 @@ static const SKDUint32 SKD_IR_IMAGE_WIDER[] = {
 static SKDLength skd_ir_image_position(SKDUint32 opcode, SKDUint32 bits) {
 	return skd_ir_image_mask(opcode) + 1 + skd_popcount(bits & SKD_IR_IMAGE_WIDER[0])
 	     + skd_popcount(bits & SKD_IR_IMAGE_WIDER[1]);
+}
+
+SKDLength skd_ir_image_layout(SKDUint32 opcode, SKDUint32 bits, SKDLength* positions) {
+	SKDLength at = skd_ir_image_mask(opcode) + 1;
+	for (SKDLength i = 0; i < SKD_IR_IMAGE_OPERAND_COUNT; i++) {
+		const SKDIRImageOperandRow* const row = &SKD_IR_IMAGE_OPERANDS[i];
+		const SKDBool present = (bits & row->bit) != 0;
+		positions[i] = present ? at : SKD_LENGTH_MAX;
+		at += present ? row->operands : 0;
+	}
+	return at;
 }
 
 SKDLength skd_ir_image_operand(const SKDIRInst* inst, SKDIRImageOperand bit) {
@@ -558,8 +569,31 @@ static SKDBool skd_ir_symbols_moved(const SKDIRSymbolTable* table, const void* c
 	return false;
 }
 
-static void skd_ir_index_symbols(SKDIRModule* module, SKDContext* ctx) {
+typedef struct SKDIRSymbolKey SKDIRSymbolKey;
+
+struct SKDIRSymbolKey {
+	SKDString       name;
+	SKDIRSymbolKind kind;
+};
+
+static SKDUint64 skd_ir_symbol_hash(SKDString name, SKDIRSymbolKind kind) {
+	return skd_hash_u32(skd_hash_string(SKD_HASH_SEED, name), (SKDUint32)kind);
+}
+
+static SKDBool skd_ir_symbol_equal(const void* udata, SKDUint32 value, const void* key) {
+	SKDIRModule* const module = (SKDIRModule*)udata;
+	const SKDIRSymbolKey* const want = (const SKDIRSymbolKey*)key;
+	const SKDIRSymbolKind kind = SKD_IR_SYMBOL_KIND(value);
+	if (kind != want->kind) {
+		return false;
+	}
+	const SKDIRSymbol* const symbol = skd_ir_symbol_at(module, kind, SKD_IR_SYMBOL_ID(value));
+	return skd_string_equal(symbol->name, want->name);
+}
+
+static SKDBool skd_ir_index_symbols(SKDIRModule* module, SKDContext* ctx) {
 	SKDIRSymbolTable* const table = &module->symbols;
+	const SKDAllocator* const allocator = &module->arena.allocator;
 	const void* const buffers[SKD_IR_SYMBOL_COUNT] = {
 		skd_slice_data(module->functions), skd_slice_data(module->templates),
 		skd_slice_data(module->globals), skd_slice_data(module->aliases)
@@ -570,40 +604,73 @@ static void skd_ir_index_symbols(SKDIRModule* module, SKDContext* ctx) {
 	};
 	if (skd_ir_symbols_moved(table, buffers, lengths)) {
 		skd_table_clear(&table->by_name);
+		for (SKDUint32 kind = 0; kind < SKD_IR_SYMBOL_COUNT; kind++) {
+			if (table->next[kind]) {
+				skd_vec_clear(table->next[kind]);
+			}
+		}
 		skd_memory_fill(table->lengths, 0, sizeof table->lengths);
 	}
 	for (SKDUint32 kind = 0; kind < SKD_IR_SYMBOL_COUNT; kind++) {
+		if (lengths[kind] == table->lengths[kind]) {
+			table->buffers[kind] = buffers[kind];
+			continue;
+		}
+		if (!table->next[kind] && !skd_vec_new(ctx, table->next[kind], allocator, lengths[kind])) {
+			return false;
+		}
+		if (!skd_vec_resize(ctx, table->next[kind], lengths[kind])) {
+			return false;
+		}
 		for (SKDLength id = table->lengths[kind]; id < lengths[kind]; id++) {
 			const SKDIRSymbol* const symbol = skd_ir_symbol_at(module, kind, id);
-			const SKDUint64 hash = skd_hash_string(SKD_HASH_SEED, symbol->name);
-			skd_table_insert(ctx, &table->by_name, hash, SKD_IR_SYMBOL_PACK(kind, id));
+			const SKDIRSymbolKey key = { symbol->name, (SKDIRSymbolKind)kind };
+			const SKDUint64 hash = skd_ir_symbol_hash(symbol->name, (SKDIRSymbolKind)kind);
+			const SKDUint32 packed = SKD_IR_SYMBOL_PACK(kind, id);
+			SKDLength slot = SKD_TABLE_START;
+			SKDUint32 head = 0;
+			if (skd_table_next(&table->by_name, hash, skd_ir_symbol_equal, module, &key, &slot, &head)) {
+				table->next[kind][id] = SKD_IR_SYMBOL_ID(head) + 1;
+				skd_table_replace(&table->by_name, slot, packed);
+			} else {
+				table->next[kind][id] = 0;
+				if (!skd_table_insert(ctx, &table->by_name, hash, packed)) {
+					return false;
+				}
+			}
+			table->lengths[kind] = id + 1;
 		}
 		table->buffers[kind] = buffers[kind];
-		table->lengths[kind] = lengths[kind];
 	}
-}
-
-static SKDBool skd_ir_symbol_name_equal(const void* udata, SKDUint32 value, const void* key) {
-	SKDIRModule* const module = (SKDIRModule*)udata;
-	const SKDIRSymbolKind kind = SKD_IR_SYMBOL_KIND(value);
-	const SKDIRSymbol* const symbol = skd_ir_symbol_at(module, kind, SKD_IR_SYMBOL_ID(value));
-	return skd_string_equal(symbol->name, *(const SKDString*)key);
+	return true;
 }
 
 SKDBool skd_ir_find_symbol(SKDIRModule* module, SKDContext* ctx, SKDString name,
                            SKDIRSymbolKind kind, SKDLength* cursor, SKDUint32* id)
 {
-	const SKDUint64 hash = skd_hash_string(SKD_HASH_SEED, name);
-	const SKDTable* const by_name = &module->symbols.by_name;
-	SKDUint32 value = 0;
-	skd_ir_index_symbols(module, ctx);
-	while (skd_table_next(by_name, hash, skd_ir_symbol_name_equal, module, &name, cursor, &value)) {
-		if (SKD_IR_SYMBOL_KIND(value) == kind) {
-			*id = SKD_IR_SYMBOL_ID(value);
-			return true;
+	SKDIRSymbolTable* const table = &module->symbols;
+	if (*cursor == SKD_TABLE_START) {
+		const SKDIRSymbolKey key = { name, kind };
+		const SKDUint64 hash = skd_ir_symbol_hash(name, kind);
+		SKDLength slot = SKD_TABLE_START;
+		SKDUint32 value = 0;
+		if (!skd_ir_index_symbols(module, ctx)
+		 || !skd_table_next(&table->by_name, hash, skd_ir_symbol_equal, module, &key, &slot, &value))
+		{
+			*cursor = 0;
+			return false;
 		}
+		const SKDUint32 head = SKD_IR_SYMBOL_ID(value);
+		*id = head;
+		*cursor = table->next[kind][head];
+		return true;
+	} else if (*cursor == 0) {
+		return false;
 	}
-	return false;
+	const SKDUint32 current = (SKDUint32)(*cursor - 1);
+	*id = current;
+	*cursor = table->next[kind][current];
+	return true;
 }
 
 typedef struct SKDIRSummarize SKDIRSummarize;
@@ -1116,7 +1183,7 @@ static SKDBool skd_ir_has_bits(const SKDType* type, SKDUint32 kinds, SKDUint32 l
 static SKDBool skd_ir_is_lane_of(const SKDType* type, const SKDType* of) {
 	SKDScalarType scalar;
 	return type->kind == SKD_TYPE_KIND_SCALAR && skd_type_component(of, &scalar)
-	    && skd_type_scalar_equal(type->as.scalar, scalar);
+	    && skd_type_scalar_equal(skd_type_scalar_of(type), scalar);
 }
 
 static SKDBool skd_ir_is_splat_of(const SKDType* operand, const SKDType* result) {
@@ -1195,7 +1262,7 @@ static SKDBool skd_ir_types_literal(const SKDIRInstTypes* types, SKDLength index
 }
 
 static const SKDType* skd_ir_element(const SKDType* aggregate, SKDIROperandType subscript) {
-	const SKDBool unsized = skd_type_unsized(aggregate);
+	const SKDBool unsized = skd_type_is_unsized(aggregate);
 	const SKDType* const type = subscript.literal ? SKD_NULLPTR : subscript.type;
 	if (aggregate->kind == SKD_TYPE_KIND_TUPLE) {
 		return SKD_NULLPTR;
@@ -1226,10 +1293,9 @@ static SKDBool skd_ir_check_none(const SKDIRTypingView* view) {
 
 static SKDBool skd_ir_check_compare(const SKDIRTypingView* view) {
 	const SKDType* const named = view->types->named;
-	const SKDBool nominal = named->kind == SKD_TYPE_KIND_ENUM || named->kind == SKD_TYPE_KIND_DOMAIN;
 	SKDScalarType scalar;
 	return skd_ir_has_bits(view->columns[SKD_IR_COLUMN_R], SKD_KINDS_BOOL, skd_type_lanes(named), 32)
-	    && skd_ir_has_kinds(nominal ? skd_type_underlying(named) : named, view->kinds, &scalar);
+	    && skd_ir_has_kinds(skd_type_underlying(named), view->kinds, &scalar);
 }
 
 static SKDBool skd_ir_can_convert(const SKDType* from, const SKDType* to, SKDBool bitcast) {
@@ -1250,9 +1316,7 @@ static SKDBool skd_ir_can_convert(const SKDType* from, const SKDType* to, SKDBoo
 	         || (!skd_type_is_generic(from) && !skd_type_is_generic(to))))
 	{
 		return false;
-	} else if (from->kind == SKD_TYPE_KIND_ENUM || to->kind == SKD_TYPE_KIND_ENUM
-	        || from->kind == SKD_TYPE_KIND_DOMAIN || to->kind == SKD_TYPE_KIND_DOMAIN)
-	{
+	} else if (skd_type_is_key(from) || skd_type_is_key(to)) {
 		return skd_type_underlying(from)->kind == SKD_TYPE_KIND_SCALAR
 		    && skd_type_underlying(to)->kind == SKD_TYPE_KIND_SCALAR;
 	}
@@ -1280,13 +1344,13 @@ static SKDBool skd_ir_has_dims(const SKDType* type, const SKDType* scalar, SKDAr
 {
 	if (!cols.type) {
 		return type->kind == SKD_TYPE_KIND_VECTOR && skd_type_scalar_part(type) == scalar
-		    && skd_arg_equal(*skd_slice_data(type->args), rows);
+		    && skd_arg_equal(skd_type_count_arg(type), rows);
 	} else if (type->kind != SKD_TYPE_KIND_MATRIX || skd_type_scalar_part(type) != scalar) {
 		return false;
 	}
-	const SKDType* const column = *skd_slice_data(type->parts);
-	return skd_arg_equal(*skd_slice_data(type->args), cols)
-	    && skd_arg_equal(*skd_slice_data(column->args), rows);
+	const SKDType* const column = skd_type_member(type, 0);
+	return skd_arg_equal(skd_type_count_arg(type), cols)
+	    && skd_arg_equal(skd_type_count_arg(column), rows);
 }
 
 static SKDBool skd_ir_check_product(const SKDIRTypingView* view) {
@@ -1301,7 +1365,7 @@ static SKDBool skd_ir_check_transpose(const SKDIRTypingView* view) {
 	const SKDType* const a = view->columns[SKD_IR_COLUMN_A];
 	return a->kind == SKD_TYPE_KIND_MATRIX
 	    && skd_ir_has_dims(view->columns[SKD_IR_COLUMN_R], skd_type_scalar_part(a),
-		*skd_slice_data(skd_slice_data(a->parts)[0]->args), *skd_slice_data(a->args));
+		skd_type_count_arg(skd_type_member(a, 0)), skd_type_count_arg(a));
 }
 
 static SKDBool skd_ir_check_construct(const SKDIRTypingView* view) {
@@ -1367,47 +1431,44 @@ static SKDBool skd_ir_check_shuffle(const SKDIRTypingView* view) {
 
 static SKDBool skd_ir_check_alloca(const SKDIRTypingView* view) {
 	const SKDType* const result = view->columns[SKD_IR_COLUMN_R];
-	return result->kind == SKD_TYPE_KIND_REFERENCE && skd_type_in(result, SKD_SPACE_THREAD)
-	    && skd_type_nonref(result) == view->types->named
+	return skd_type_in(result, SKD_SPACE_THREAD) && skd_type_nonref(result) == view->types->named
 	    && !skd_type_is_runtime_sized(view->types->named);
 }
 
 static SKDBool skd_ir_check_access(const SKDIRTypingView* view) {
 	const SKDType* const a = view->columns[SKD_IR_COLUMN_A];
 	const SKDType* const r = view->columns[SKD_IR_COLUMN_R];
-	return a->kind == SKD_TYPE_KIND_REFERENCE && r->kind == SKD_TYPE_KIND_REFERENCE
+	return a->kind == SKD_TYPE_KIND_REF && r->kind == SKD_TYPE_KIND_REF
 	    && skd_type_space_of(r) == skd_type_space_of(a)
 	    && skd_type_nonref(r) == skd_ir_types_element(view->types, skd_type_nonref(a), 1);
 }
 
 static SKDBool skd_ir_check_load(const SKDIRTypingView* view) {
 	const SKDType* const a = view->columns[SKD_IR_COLUMN_A];
-	return a->kind == SKD_TYPE_KIND_REFERENCE && skd_type_readable(skd_type_space_of(a))
+	return a->kind == SKD_TYPE_KIND_REF && skd_type_readable(skd_type_space_of(a))
 	    && skd_type_nonref(a) == view->columns[SKD_IR_COLUMN_R];
 }
 
 static SKDBool skd_ir_check_store(const SKDIRTypingView* view) {
 	const SKDType* const a = view->columns[SKD_IR_COLUMN_A];
-	return a->kind == SKD_TYPE_KIND_REFERENCE && skd_type_writable(skd_type_space_of(a))
+	return a->kind == SKD_TYPE_KIND_REF && skd_type_writable(skd_type_space_of(a))
 	    && skd_type_nonref(a) == view->columns[SKD_IR_COLUMN_B];
 }
 
 static SKDUint32 skd_ir_texel_coordinates(const SKDType* image) {
 	const SKDImageDimensionRow* const dimension = skd_type_dimension(image);
-	return dimension->coordinates + (image->as.image.layered && dimension->layer_lane);
+	return dimension->coordinates + (skd_type_is_layered(image) && dimension->layer_lane);
 }
 
 static SKDBool skd_ir_check_texel(const SKDIRTypingView* view) {
 	const SKDType* const a = view->columns[SKD_IR_COLUMN_A];
 	const SKDType* const c = view->columns[SKD_IR_COLUMN_C];
 	const SKDType* const r = view->columns[SKD_IR_COLUMN_R];
-	return a->kind == SKD_TYPE_KIND_IMAGE && a->as.image.kind == SKD_IMAGE_STORAGE
-	    && (view->types->count == 3) == a->as.image.multisampled
+	return skd_type_is_image(a) && (view->types->count == 3) == skd_type_is_multisampled(a)
 	    && (!c || skd_ir_has_lanes(c, SKD_KINDS_INT, 1))
 	    && skd_ir_has_bits(view->columns[SKD_IR_COLUMN_B], SKD_KINDS_SINT,
 		skd_ir_texel_coordinates(a), 32)
-	    && r->kind == SKD_TYPE_KIND_REFERENCE && skd_type_in(r, SKD_SPACE_IMAGE)
-	    && skd_type_nonref(r) == *skd_slice_data(a->parts);
+	    && skd_type_in(r, SKD_SPACE_IMAGE) && skd_type_nonref(r) == skd_type_texel_type(a);
 }
 
 static SKDBool skd_ir_check_image_access(const SKDIRInstTypes* types, const SKDType* image,
@@ -1415,11 +1476,11 @@ static SKDBool skd_ir_check_image_access(const SKDIRInstTypes* types, const SKDT
 {
 	const SKDType* const coords = skd_ir_types_operand(types, 1);
 	const SKDType* const last = skd_ir_types_operand(types, types->count - 1);
-	return (image->as.image.multisampled ? extra : !extra || level)
+	return (skd_type_is_multisampled(image) ? extra : !extra || level)
 	    && (!extra || skd_ir_has_lanes(last, SKD_KINDS_INT, 1))
 	    && skd_ir_has_bits(coords, SKD_KINDS_SINT, skd_ir_texel_coordinates(image), 32) && texel
 	    && texel->kind == SKD_TYPE_KIND_VECTOR && skd_type_lanes(texel) == 4
-	    && skd_type_scalar_part(texel) == *skd_slice_data(image->parts);
+	    && skd_type_scalar_part(texel) == skd_type_texel_type(image);
 }
 
 static SKDBool skd_ir_check_imgload(const SKDIRTypingView* view) {
@@ -1428,7 +1489,7 @@ static SKDBool skd_ir_check_imgload(const SKDIRTypingView* view) {
 		return false;
 	}
 	const SKDType* const texel = view->columns[SKD_IR_COLUMN_R];
-	const SKDBool storage = a->as.image.kind == SKD_IMAGE_STORAGE;
+	const SKDBool storage = skd_type_is_image(a);
 	return skd_ir_check_image_access(view->types, a, texel, view->types->count == 3, !storage)
 	    && (storage || skd_type_dimension(a)->fetch);
 }
@@ -1436,7 +1497,7 @@ static SKDBool skd_ir_check_imgload(const SKDIRTypingView* view) {
 static SKDBool skd_ir_check_imgstore(const SKDIRTypingView* view) {
 	const SKDType* const a = view->columns[SKD_IR_COLUMN_A];
 	const SKDType* const texel = view->columns[SKD_IR_COLUMN_C];
-	return a->kind == SKD_TYPE_KIND_IMAGE && a->as.image.kind == SKD_IMAGE_STORAGE
+	return skd_type_is_image(a)
 	    && skd_ir_check_image_access(view->types, a, texel, view->types->count == 4, false);
 }
 
@@ -1448,11 +1509,15 @@ static SKDBool skd_ir_check_input(const SKDIRTypingView* view) {
 
 // Compare image types in everything except kind and layers.
 static SKDBool skd_ir_has_same_texels(const SKDType* a, const SKDType* b) {
-	return a->kind == SKD_TYPE_KIND_IMAGE && b->kind == SKD_TYPE_KIND_IMAGE
-	    && a->as.image.dimensions == b->as.image.dimensions
-	    && a->as.image.multisampled == b->as.image.multisampled
-	    && *skd_slice_data(a->parts) == *skd_slice_data(b->parts)
-	    && skd_arg_equal(skd_slice_load(a->args, 1), skd_slice_load(b->args, 1));
+	if (a->kind != SKD_TYPE_KIND_IMAGE || b->kind != SKD_TYPE_KIND_IMAGE) {
+		return false;
+	}
+	const SKDTypeImage* const ia = skd_type_as_image(a);
+	const SKDTypeImage* const ib = skd_type_as_image(b);
+	return ia->dimensions == ib->dimensions
+	    && skd_type_is_multisampled(ia) == skd_type_is_multisampled(ib)
+	    && ia->texel == ib->texel
+	    && skd_arg_equal(skd_type_image_arg(a, 1), skd_type_image_arg(b, 1));
 }
 
 static SKDBool skd_ir_check_layer(const SKDIRTypingView* view) {
@@ -1461,8 +1526,9 @@ static SKDBool skd_ir_check_layer(const SKDIRTypingView* view) {
 	SKDUint64 value = 0;
 	const SKDBool indexed = skd_ir_types_literal(view->types, 1, &value)
 	                     || skd_ir_has_lanes(view->columns[SKD_IR_COLUMN_B], SKD_KINDS_INT, 1);
-	return skd_ir_has_same_texels(layer, image) && image->as.image.layered
-	    && !layer->as.image.layered && layer->as.image.kind == image->as.image.kind
+	return skd_ir_has_same_texels(layer, image) && skd_type_is_layered(image)
+	    && !skd_type_is_layered(layer)
+	    && skd_type_as_image(layer)->image_kind == skd_type_as_image(image)->image_kind
 	    && skd_type_layers(layer) == 0 && indexed;
 }
 
@@ -1470,9 +1536,9 @@ static SKDBool skd_ir_check_sampled(const SKDIRTypingView* view) {
 	const SKDType* const sampled = view->columns[SKD_IR_COLUMN_R];
 	const SKDType* const texture = view->columns[SKD_IR_COLUMN_A];
 	return skd_ir_has_same_texels(sampled, texture)
-	    && sampled->as.image.kind == SKD_IMAGE_SAMPLED && texture->as.image.kind == SKD_IMAGE_TEXTURE
-	    && sampled->as.image.layered == texture->as.image.layered
-	    && skd_arg_equal(skd_slice_load(sampled->args, 0), skd_slice_load(texture->args, 0))
+	    && skd_type_is_sampled(sampled) && skd_type_is_texture(texture)
+	    && skd_type_is_layered(sampled) == skd_type_is_layered(texture)
+	    && skd_arg_equal(skd_type_image_arg(sampled, 0), skd_type_image_arg(texture, 0))
 	    && view->columns[SKD_IR_COLUMN_B]->kind == SKD_TYPE_KIND_SAMPLER;
 }
 
@@ -1483,10 +1549,11 @@ static SKDBool skd_ir_check_query(const SKDIRTypingView* view) {
 	if (image->kind != SKD_TYPE_KIND_IMAGE) {
 		return false;
 	}
+	const SKDTypeImage* const img = skd_type_as_image(image);
 	const SKDBool levels = view->types->opcode == SKD_IR_QUERYLEVELS;
-	const SKDUint32 lanes = skd_type_dimension(image)->sizes + image->as.image.layered;
+	const SKDUint32 lanes = skd_type_dimension(image)->sizes + skd_type_is_layered(img);
 	if (view->types->opcode == SKD_IR_QUERYSAMPLES) {
-		return image->as.image.multisampled && skd_ir_has_bits(r, SKD_KINDS_UINT, 1, 32);
+		return skd_type_is_multisampled(img) && skd_ir_has_bits(r, SKD_KINDS_UINT, 1, 32);
 	}
 	return (skd_type_is_mipmapped(image) || (view->types->opcode == SKD_IR_QUERYSIZE && !level))
 	    && (!level || skd_ir_has_bits(level, SKD_KINDS_INT, 1, 32))
@@ -1494,15 +1561,18 @@ static SKDBool skd_ir_check_query(const SKDIRTypingView* view) {
 }
 
 static SKDBool skd_ir_is_sampling(const SKDType* image, const SKDType* at) {
-	return image->kind == SKD_TYPE_KIND_IMAGE && image->as.image.kind == SKD_IMAGE_SAMPLED
-	    && !image->as.image.multisampled
-	    && skd_ir_has_bits(at, SKD_KINDS_FLOAT,
-		skd_type_coordinates(image) + image->as.image.layered, 32);
+	if (!skd_type_is_sampled(image)) {
+		return false;
+	}
+	const SKDTypeImage* const img = skd_type_as_image(image);
+	const SKDUint32 lanes = skd_type_coordinates(image) + skd_type_is_layered(img);
+	return !skd_type_is_multisampled(img) && skd_ir_has_bits(at, SKD_KINDS_FLOAT, lanes, 32);
 }
 
 static SKDBool skd_ir_check_querylod(const SKDIRTypingView* view) {
 	const SKDType* const image = view->columns[SKD_IR_COLUMN_A];
-	return skd_ir_is_sampling(image, view->columns[SKD_IR_COLUMN_B]) && !image->as.image.layered;
+	return skd_ir_is_sampling(image, view->columns[SKD_IR_COLUMN_B])
+	    && !skd_type_is_layered(image);
 }
 
 static SKDBool skd_ir_fits_image_operand(const SKDIRImageOperandRow* row, const SKDType* type,
@@ -1530,11 +1600,11 @@ static SKDBool skd_ir_check_sample(const SKDIRTypingView* view) {
 	if (!skd_ir_is_sampling(image, view->columns[SKD_IR_COLUMN_B])) {
 		return false;
 	}
-	const SKDImageDimension dimension = skd_type_dimension_row(image->as.image.dimensions);
+	const SKDImageDimension dimension = skd_type_dimension_row(skd_type_as_image(image)->dimensions);
 	const SKDBool flat = SKD_IMAGE_DIMENSIONS[dimension].flat;
 	SKDUint64 component = 4;
 	const SKDBool chosen = skd_ir_types_literal(view->types, 2, &component) && component <= 3;
-	const SKDType* const lane = *skd_slice_data(image->parts);
+	const SKDType* const lane = skd_type_texel_type(image);
 	const SKDType* const reference = compared ? skd_ir_types_operand(view->types, 2) : lane;
 	if ((uncompared == SKD_IR_GATHER && !flat) || (dense == SKD_IR_GATHER && !chosen)
 	 || (compared && (!flat || lane != &SKD_TYPE_F32 || reference != lane)))
@@ -1553,25 +1623,25 @@ static SKDBool skd_ir_check_sample(const SKDIRTypingView* view) {
 	const SKDUint32 shifts = bits & (SKD_IR_IMAGE_OFFSET | SKD_IR_IMAGE_OFFSETS);
 	const SKDBool explicit_lod = uncompared == SKD_IR_SAMPLELOD;
 	const SKDBool sparse_allowed = SKD_IMAGE_DIMENSIONS[dimension].sparse;
+	SKDLength positions[SKD_IR_IMAGE_OPERAND_COUNT];
 	if (!texel || (sparse && (!sparse_allowed || !skd_ir_has_bits(s, SKD_KINDS_BOOL, 1, 32)))
 	 || (bits & ~(SKDUint32)SKD_IR_OPCODES[opcode].image) != 0
 	 || (shifts & (shifts - 1)) != 0
-	 || skd_ir_image_position(opcode, bits) != view->types->count
+	 || skd_ir_image_layout(opcode, bits, positions) != view->types->count
 	 || (explicit_lod && (lod == 0 || (lod & (lod - 1)) != 0))
 	 || (explicit_lod && (bits & SKD_IR_IMAGE_CLAMP) != 0 && lod != SKD_IR_IMAGE_GRAD))
 	{
 		return false;
 	}
-	SKDLength operand = skd_ir_image_mask(opcode) + 1;
 	for (SKDLength i = 0; i < SKD_IR_IMAGE_OPERAND_COUNT; i++) {
 		const SKDIRImageOperandRow* const row = &SKD_IR_IMAGE_OPERANDS[i];
-		if ((bits & row->bit) == 0) {
+		if (positions[i] == SKD_LENGTH_MAX) {
 			continue;
 		} else if ((row->dimensions >> dimension & 1u) == 0) {
 			return false;
 		}
-		for (SKDLength end = operand + row->operands; operand < end; operand++) {
-			const SKDType* const type = skd_ir_types_operand(view->types, operand);
+		for (SKDLength k = 0; k < row->operands; k++) {
+			const SKDType* const type = skd_ir_types_operand(view->types, positions[i] + k);
 			if (!skd_ir_fits_image_operand(row, type, skd_type_coordinates(image))) {
 				return false;
 			}
@@ -1584,7 +1654,7 @@ static SKDBool skd_ir_check_atomic(const SKDIRTypingView* view) {
 	const SKDType* const reference = view->columns[SKD_IR_COLUMN_A];
 	const SKDType* const r = view->columns[SKD_IR_COLUMN_R];
 	const SKDType* const target = skd_type_nonref(reference);
-	if (reference->kind != SKD_TYPE_KIND_REFERENCE || target->kind != SKD_TYPE_KIND_SCALAR
+	if (reference->kind != SKD_TYPE_KIND_REF || target->kind != SKD_TYPE_KIND_SCALAR
 	 || !skd_ir_is_number(target, view->kinds) || (r && r != target)
 	 || !skd_type_bound_allows(SKD_BOUND_ATOMIC, skd_type_space_of(reference)))
 	{
@@ -1646,8 +1716,8 @@ static const SKDIRTypingRow* skd_ir_typing_row(SKDUint32 opcode) {
 }
 
 static SKDBool skd_ir_is_value_type(const SKDType* type, SKDBool refers) {
-	return type->kind != SKD_TYPE_KIND_SIGNATURE && !skd_type_is_function(type)
-	    && (refers || type->kind != SKD_TYPE_KIND_REFERENCE) && !skd_type_is_runtime_sized(type);
+	return type->kind != SKD_TYPE_KIND_SIG && !skd_type_is_fn(type)
+	    && (refers || type->kind != SKD_TYPE_KIND_REF) && !skd_type_is_runtime_sized(type);
 }
 
 SKDBool skd_ir_check_typing(const SKDIRInstTypes* types) {
@@ -1711,24 +1781,25 @@ SKDBool skd_ir_takes_matrices(SKDUint32 opcode) {
 static const SKDIRImageOperandRow* skd_ir_image_operand_row(const SKDIRInst* inst,
                                                             SKDLength operand)
 {
-	const SKDLength mask = skd_ir_image_mask(skd_ir_opcode(inst));
-	const SKDUint32 bits = skd_ir_index(inst, mask);
-	SKDLength first = mask + 1;
+	const SKDUint32 opcode = skd_ir_opcode(inst);
+	const SKDUint32 bits = skd_ir_index(inst, skd_ir_image_mask(opcode));
+	SKDLength positions[SKD_IR_IMAGE_OPERAND_COUNT];
+	skd_ir_image_layout(opcode, bits, positions);
 	for (SKDLength i = 0; i < SKD_IR_IMAGE_OPERAND_COUNT; i++) {
 		const SKDIRImageOperandRow* const row = &SKD_IR_IMAGE_OPERANDS[i];
-		const SKDLength end = first + ((bits & row->bit) != 0 ? row->operands : 0);
-		if (operand >= first && operand < end) {
+		if (positions[i] != SKD_LENGTH_MAX && operand >= positions[i]
+		 && operand < positions[i] + row->operands)
+		{
 			return row;
 		}
-		first = end;
 	}
 	return SKD_NULLPTR;
 }
 
 static const SKDType* skd_ir_lane(const SKDType* type) {
 	const SKDType* lane = type;
-	while (lane && (lane->kind == SKD_TYPE_KIND_VECTOR || lane->kind == SKD_TYPE_KIND_MATRIX)) {
-		lane = *skd_slice_data(lane->parts);
+	while (lane && skd_type_is_vector_or_matrix(lane)) {
+		lane = skd_type_member(lane, 0);
 	}
 	return lane;
 }
@@ -1827,7 +1898,7 @@ static const SKDType* skd_ir_position_want(const SKDIRModule* module, const SKDI
 		const SKDType* const callee = skd_ir_callee_type(module, fn, inst);
 		const SKDLength param = skd_ir_call_param(opcode, callee, operand);
 		return param != SKD_LENGTH_MAX
-			? skd_slice_load(skd_type_params(skd_type_signature(callee)), param)
+			? skd_slice_load(skd_type_params(skd_type_sig(callee)), param)
 			: SKD_NULLPTR;
 	}
 	case SKD_IR_LITERAL_RETURN: {
@@ -2118,7 +2189,7 @@ static SKDBool skd_ir_value_new(SKDIRBuilder* builder, const SKDType* type, SKDI
 }
 
 const SKDType* skd_ir_builder_value_type(const SKDIRBuilder* builder, SKDIRValue value) {
-	return value == SKD_IR_VALUE_NONE ? &builder->none_type : builder->insertion.values[value].type;
+	return value == SKD_IR_VALUE_NONE ? &SKD_TYPE_VOID : builder->insertion.values[value].type;
 }
 
 // No defining instruction exists for parameters or none.
@@ -2167,7 +2238,6 @@ void skd_ir_builder_init(SKDIRBuilder* builder, SKDIRModule* module, SKDContext*
 	builder->module = module;
 	builder->allocator = &module->arena.allocator;
 	builder->ctx = ctx;
-	builder->none_type = skd_type_void();
 	builder->none[0] = SKD_IR_PHI | (SKDUint32)SKD_IR_LIMIT << SKD_IR_COUNT_SHIFT;
 	if (!skd_ir_builder_adopt(builder, module)) {
 		builder->status = SKD_STATUS_INVALID;
@@ -2373,7 +2443,7 @@ static SKDBool skd_ir_function_resume_(SKDIRBuilder* builder, SKDIRFunction* fun
 	}
 	for skd_slice_each(const SKDArg, generic, generics) {
 		const SKDType* const param = generic->type;
-		if (skd_type_is_constant(*generic)
+		if (skd_arg_is_constant(*generic)
 		 && !skd_ir_value_new(builder, skd_type_param_type(param), SKD_NULLPTR, &value))
 		{
 			return false;
@@ -2461,7 +2531,8 @@ static SKDBool skd_ir_function_end_(SKDIRBuilder* builder) {
 	SKDIRInsertion* const insertion = &builder->insertion;
 	SKDIRFunction* const fn = insertion->function;
 	const SKDType* const type = fn->symbol.type;
-	const SKDLength params = type->as.signature.constants + skd_type_arguments(type);
+	const SKDLength params =
+		skd_type_sig_constants(type, ~(SKDLength)0) + skd_type_arguments(type);
 	const SKDAllocator* const allocator = builder->allocator;
 	if (!skd_ir_block_end_(builder) || !skd_ir_body_close(builder)
 	 || !skd_ir_yield_empty_blocks(builder)
@@ -2598,8 +2669,9 @@ SKDIROperand skd_ir_build_literal(SKDIRBuilder* builder, const SKDType* type, SK
 static SKDIROperand skd_ir_build_scalar_(SKDIRBuilder* builder, SKDScalarKind kind, SKDUint32 bits,
                                          SKDUint64 imm)
 {
-	const SKDType* type = SKD_NULLPTR;
-	if (!skd_type_intern(&builder->module->types, builder->ctx, skd_type_scalar(kind, bits), &type)) {
+	(void)builder;
+	const SKDType* const type = skd_type_scalar(kind, bits);
+	if (!type) {
 		return SKD_IR_NONE;
 	}
 	const SKDUint64 value = kind == SKD_SCALAR_KIND_FLOAT
@@ -2627,7 +2699,7 @@ SKDIROperand skd_ir_build_number(SKDIRBuilder* builder, const SKDType* type, SKD
 	if (type->kind != SKD_TYPE_KIND_VECTOR) {
 		return skd_ir_build_literal(builder, type, skd_const_number(type, number));
 	}
-	const SKDType* const lane = *skd_slice_data(type->parts);
+	const SKDType* const lane = skd_type_member(type, 0);
 	const SKDLength count = skd_type_length(type);
 	for (SKDLength i = 0; i < count; i++) {
 		lanes[i] = skd_ir_build_literal(builder, lane, skd_const_number(lane, number));
@@ -2639,8 +2711,8 @@ SKDIROperand skd_ir_build_convert(SKDIRBuilder* builder, SKDIROperand value, con
                                   const SKDType* to)
 {
 	const SKDBool concrete = !skd_type_is_generic(from) && !skd_type_is_generic(to);
-	const SKDBool truth = skd_type_scalar_of(from).kind == SKD_SCALAR_KIND_BOOL;
-	const SKDBool test = skd_type_scalar_of(to).kind == SKD_SCALAR_KIND_BOOL;
+	const SKDBool truth = skd_type_is_bool(from);
+	const SKDBool test = skd_type_is_bool(to);
 	if (from == to) {
 		return value;
 	} else if (concrete && truth && !test) {
@@ -2649,7 +2721,7 @@ SKDIROperand skd_ir_build_convert(SKDIRBuilder* builder, SKDIROperand value, con
 		if (from->kind == SKD_TYPE_KIND_VECTOR) {
 			SKDTypeTable* const types = &builder->module->types;
 			const SKDUint32 lanes = skd_type_lanes(from);
-			skd_type_intern_vector(types, builder->ctx, SKD_TYPE_B32.as.scalar, lanes, &wide);
+			skd_type_intern_vector(types, builder->ctx, SKD_TYPE_B32_.scalar, lanes, &wide);
 		}
 		const SKDIROperand b = skd_ir_build_convert(builder, value, from, wide);
 		const SKDIROperand one = skd_ir_build_number(builder, to, 1);
@@ -2661,17 +2733,23 @@ SKDIROperand skd_ir_build_convert(SKDIRBuilder* builder, SKDIROperand value, con
 	return skd_ir_build_typed(builder, SKD_IR_CONVERT, to, from, &value, 1);
 }
 
-static SKDIROperand skd_ir_build_stored(SKDIRBuilder* builder, const SKDType* type,
-                                        const SKDUint64* values, SKDLength* at)
+SKDIROperand skd_ir_build_stored_address(SKDIRBuilder* builder, const SKDType* type,
+                                         const SKDUint64* values, SKDLength* at)
 {
 	SKDTypeTable* const types = &builder->module->types;
 	const SKDLength n_values = skd_const_count(type);
 	const SKDIROperand global = skd_ir_literal((SKDUint32)skd_vec_length(builder->globals));
 	const SKDType* reference = SKD_NULLPTR;
 	skd_ir_constant_define(builder, SKD_STRING("folded"), type, values + *at, n_values);
-	skd_type_intern_reference(types, builder->ctx, type, SKD_SPACE_CONSTANT, &reference);
+	skd_type_intern_ref(types, builder->ctx, type, SKD_SPACE_CONSTANT, &reference);
 	*at += n_values;
-	const SKDIROperand address = skd_ir_build_value(builder, SKD_IR_GLOBAL, reference, &global, 1);
+	return skd_ir_build_value(builder, SKD_IR_GLOBAL, reference, &global, 1);
+}
+
+static SKDIROperand skd_ir_build_stored(SKDIRBuilder* builder, const SKDType* type,
+                                        const SKDUint64* values, SKDLength* at)
+{
+	const SKDIROperand address = skd_ir_build_stored_address(builder, type, values, at);
 	return skd_ir_build_value(builder, SKD_IR_LOAD, type, &address, 1);
 }
 
@@ -2682,7 +2760,7 @@ SKDIROperand skd_ir_build_folded(SKDIRBuilder* builder, const SKDType* type,
 		return skd_ir_build_literal(builder, type, values[(*at)++]);
 	}
 	const SKDLength count = skd_type_length(type);
-	if (count > SKD_IR_LIMIT) {
+	if (count > SKD_IR_LIMIT || skd_type_size(type) > SKD_VALUE_LIMIT) {
 		return skd_ir_build_stored(builder, type, values, at);
 	}
 	SKDArena* const scratch = skd_acquire_scratch(builder->ctx);
@@ -2854,6 +2932,27 @@ SKDBool skd_ir_is_sampled(SKDIRInterpolate interpolate) {
 	return SKD_IR_INTERPOLATE_SAMPLED[interpolate];
 }
 
+SKD_STATIC_ASSERT(SKD_IR_FORMAT_COUNT <= (1u << (8 - SKD_IR_BIND_FORMAT_SHIFT)), SKDIRFormat);
+
+static const SKDIRFormatRow SKD_IR_FORMATS[] = {
+#define SKD(name, glsl, kind, extended, apis) \
+	{ SKD_STRING_INIT(glsl), SKD_SCALAR_KIND_##kind, extended, SKD_IR_FORMAT_##apis },
+#include "tab/ir_format.inl"
+};
+
+const SKDIRFormatRow* skd_ir_format_row(SKDIRFormat format) {
+	return &SKD_IR_FORMATS[format];
+}
+
+SKDBool skd_ir_format_fits(SKDIRFormat format, const SKDType* type) {
+	if (format == SKD_IR_FORMAT_NONE) {
+		return true;
+	} else if (format >= SKD_IR_FORMAT_COUNT || !skd_type_is_image(type)) {
+		return false;
+	}
+	return skd_type_texel(type).kind == SKD_IR_FORMATS[format].kind;
+}
+
 SKDString skd_ir_stage_name(SKDIRStage stage) {
 	return SKD_IR_STAGES[stage];
 }
@@ -2951,6 +3050,84 @@ SKDIRValue skd_ir_trace(const SKDIRFunction* fn, SKDIRValue value, const SKDIROp
 	return value;
 }
 
+static void skd_ir_invariant_mark(SKDBitset* marked, SKDVec(SKDIRValue)* work, SKDContext* ctx,
+                                  const SKDIRInst* inst, SKDLength index)
+{
+	const SKDIRValue value = skd_ir_index(inst, index);
+	if (!skd_ir_is_literal_at(inst, index) && value != SKD_IR_VALUE_NONE
+	 && !skd_bitset_test(marked, value))
+	{
+		skd_bitset_mark(marked, value);
+		skd_vec_push(ctx, *work, value);
+	}
+}
+
+// DXIL has no invariant signature qualifier and Metal AIR only allows the use of air.invariant on
+// air.position, so invariance on other outputs (and on any output when fast-math is enabled via
+// [[math(...)]] or --math-flags) relies on keeping the arithmetic that feeds those outputs strict.
+// Walk backward from the invariant fields of each return value, including local allocas written
+// before mem2reg/sroa, so algebraic rewrites and backends can drop fast-math on just that slice
+// while leaving non-invariant outputs fast.
+SKDBitset skd_ir_invariant_values(const SKDIRFunction* fn, SKDContext* ctx) {
+	SKDBitset marked = { SKD_NULLPTR, SKD_NULLPTR, 0 };
+	SKDBool any = false;
+	for (SKDLength n = fn->stage == SKD_IR_STAGE_VERTEX ? skd_slice_length(fn->outputs) : 0, i = 0;
+	     i < n; i++)
+	{
+		any = any || skd_ir_bind_invariant(skd_slice_load(fn->outputs, i));
+	}
+	if (!any) {
+		return marked;
+	}
+	marked = skd_acquire_scratch_bitset(ctx, skd_slice_length(fn->values));
+	SKDVec(SKDIRValue) work = skd_acquire_scratch_vec(ctx, SKDIRValue, 16);
+	for skd_slice_each(SKDIRBlock* const, block, fn->blocks) {
+		for skd_slice_each(const SKDIRSlot, elem, (*block)->insts) {
+			const SKDIRInst* const inst = elem->inst;
+			if (skd_ir_opcode(inst) != SKD_IR_RETURN || skd_slice_length(skd_ir_operands(inst)) == 0
+			 || skd_ir_is_literal_at(inst, 0))
+			{
+				continue;
+			}
+			const SKDIRInst* const def = skd_ir_value_def(fn, skd_ir_index(inst, 0));
+			if (!def || skd_ir_opcode(def) != SKD_IR_CONSTRUCT) {
+				skd_ir_invariant_mark(&marked, &work, ctx, inst, 0);
+				continue;
+			}
+			for skd_slice_enumerate(i, fn->outputs) {
+				if (skd_ir_bind_invariant(skd_slice_load(fn->outputs, i))) {
+					skd_ir_invariant_mark(&marked, &work, ctx, def, i);
+				}
+			}
+		}
+	}
+	while (skd_vec_length(work) != 0) {
+		const SKDIRValue value = skd_vec_pop(work);
+		const SKDIRInst* const def = skd_ir_value_def(fn, value);
+		if (!def) {
+			continue;
+		}
+		for skd_slice_enumerate(i, skd_ir_operands(def)) {
+			skd_ir_invariant_mark(&marked, &work, ctx, def, i);
+		}
+		if (skd_ir_opcode(def) != SKD_IR_ALLOCA) {
+			continue;
+		}
+		for skd_slice_each(SKDIRBlock* const, block, fn->blocks) {
+			for skd_slice_each(const SKDIRSlot, elem, (*block)->insts) {
+				const SKDIRInst* const inst = elem->inst;
+				if (skd_ir_opcode(inst) == SKD_IR_STORE
+				 && skd_ir_handle_root(fn, skd_ir_index(inst, 0)) == value)
+				{
+					skd_ir_invariant_mark(&marked, &work, ctx, inst, 1);
+				}
+			}
+		}
+	}
+	skd_release_scratch_vec(ctx, work);
+	return marked;
+}
+
 SKDIRValue skd_ir_handle_root(const SKDIRFunction* fn, SKDIRValue pointer) {
 	static const SKDIROpcode STEPS[] = { SKD_IR_ACCESS };
 	return skd_ir_trace(fn, pointer, STEPS, SKD_COUNTOF(STEPS));
@@ -2969,7 +3146,7 @@ void skd_ir_mark_sample(const SKDIRFunction* fn, const SKDIRInst* inst, SKDUint8
 		return;
 	}
 	const SKDIRValue operand = skd_ir_index(inst, 0);
-	if (!compared && skd_ir_value_type(fn, operand)->as.image.kind == SKD_IMAGE_STORAGE) {
+	if (!compared && skd_type_is_image(skd_ir_value_type(fn, operand))) {
 		return;
 	}
 	const SKDUint8 mark = compared ? SKD_IR_SAMPLE_COMPARED : SKD_IR_SAMPLE_FETCHED;
@@ -3002,21 +3179,21 @@ static SKDIRHandle skd_ir_result_handle(const SKDIRModule* module, const SKDIRFu
 		const SKDIRValue pointer = skd_ir_index(inst, 0);
 		const SKDIRInst* const root = skd_slice_addr(fn->values, skd_ir_handle_root(fn, pointer))->def;
 		handle = (SKDIRHandle)kinds[pointer];
-		if (handle != SKD_IR_HANDLE_NONE || !skd_type_handles(type)) {
+		if (handle != SKD_IR_HANDLE_NONE || !skd_type_has_handles(type)) {
 			return handle;
 		}
 		return root && skd_ir_opcode(root) == SKD_IR_ALLOCA ? handle : SKD_IR_HANDLE_IMPLICIT;
 	}
 	case SKD_IR_BITCAST: case SKD_IR_CALL:
-		return skd_type_handles(type) ? SKD_IR_HANDLE_IMPLICIT : SKD_IR_HANDLE_NONE;
+		return skd_type_has_handles(type) ? SKD_IR_HANDLE_IMPLICIT : SKD_IR_HANDLE_NONE;
 	case SKD_IR_EXTRACT: case SKD_IR_INSERT: case SKD_IR_CONSTRUCT: case SKD_IR_SELECT:
 	case SKD_IR_PHI:
-		if (!skd_type_handles(type)) {
+		if (!skd_type_has_handles(type)) {
 			return SKD_IR_HANDLE_NONE;
 		}
 		for skd_slice_enumerate(i, skd_ir_operands(inst)) {
 			const SKDIROperand operand = skd_ir_operand(inst, i);
-			if (!operand.literal && skd_type_handles(skd_ir_value_type(fn, operand.word))) {
+			if (!operand.literal && skd_type_has_handles(skd_ir_value_type(fn, operand.word))) {
 				handle = skd_ir_handle_join(handle, (SKDIRHandle)kinds[operand.word]);
 			}
 		}
@@ -3066,7 +3243,7 @@ void skd_ir_handles(const SKDIRModule* module, const SKDIRFunction* fn, SKDUint8
 	skd_memory_fill(kinds, 0, skd_slice_length(fn->values));
 	for skd_slice_each(const SKDIRValue, arg, fn->args) {
 		const SKDType* const type = skd_ir_value_type(fn, *arg);
-		kinds[*arg] = skd_type_handles(type) ? SKD_IR_HANDLE_IMPLICIT : SKD_IR_HANDLE_NONE;
+		kinds[*arg] = skd_type_has_handles(type) ? SKD_IR_HANDLE_IMPLICIT : SKD_IR_HANDLE_NONE;
 	}
 	skd_ir_flow_init(&flow, fn, skd_ir_handles_transfer, &handles, ctx);
 	skd_ir_flow_push_all(&flow);
@@ -3188,7 +3365,7 @@ void skd_ir_reach(SKDIRModule* module, SKDBitset* functions, SKDBitset* globals,
 
 SKDBool skd_ir_bind_takes(SKDIRBind kind, const SKDType* type) {
 	return type->kind == SKD_TYPE_KIND_IMAGE
-		? kind == (type->as.image.kind == SKD_IMAGE_STORAGE ? SKD_IR_BIND_IMAGE : SKD_IR_BIND_TEXTURE)
+		? kind == (skd_type_is_image(type) ? SKD_IR_BIND_IMAGE : SKD_IR_BIND_TEXTURE)
 		: type->kind == SKD_TYPE_KIND_SAMPLER && kind == SKD_IR_BIND_SAMPLER;
 }
 
@@ -3260,14 +3437,20 @@ static void skd_ir_print_binding(SKDStream* stream, SKDIRBinding binding) {
 	} else if (binding.kind != SKD_IR_BIND_NONE) {
 		skd_fmt(stream, "{} {}", kind, binding.number);
 	}
-	if (binding.index != 0) {
-		skd_fmt(stream, " index {}", binding.index);
+	if (skd_ir_bind_index(binding) != 0) {
+		skd_fmt(stream, " index {}", skd_ir_bind_index(binding));
 	}
 	if (binding.kind == SKD_IR_BIND_LOCATION && binding.interpolate != SKD_IR_INTERPOLATE_SMOOTH) {
 		skd_fmt(stream, " {}", SKD_IR_INTERPOLATES[binding.interpolate]);
 	}
 	if (binding.kind == SKD_IR_BIND_LOCATION && binding.sampling != SKD_IR_SAMPLING_CENTER) {
 		skd_fmt(stream, " {}", SKD_IR_SAMPLINGS[binding.sampling]);
+	}
+	if (binding.kind == SKD_IR_BIND_IMAGE && skd_ir_bind_format(binding) != SKD_IR_FORMAT_NONE) {
+		skd_fmt(stream, " {}", SKD_IR_FORMATS[skd_ir_bind_format(binding)].name);
+	}
+	if (skd_ir_bind_invariant(binding)) {
+		skd_stream_print(stream, SKD_STRING(" invariant"));
 	}
 }
 
@@ -3319,16 +3502,16 @@ static void skd_ir_print_next(SKDStream* stream, SKDUint32* printed) {
 
 static SKDBool skd_ir_print_imm(SKDStream* stream, const SKDType* type, SKDUint64 imm) {
 	if (type->kind == SKD_TYPE_KIND_PARAM) {
-		const SKDType shown = skd_type_kinds(type) == 1u << SKD_SCALAR_KIND_FLOAT
-			? skd_type_scalar(SKD_SCALAR_KIND_FLOAT, 32)
-			: skd_type_scalar(SKD_SCALAR_KIND_SINT, 64);
-		return skd_ir_print_imm(stream, &shown, skd_const_instantiate(imm, type, &shown));
+		const SKDType* const shown = skd_type_kinds(type) == 1u << SKD_SCALAR_KIND_FLOAT
+			? &SKD_TYPE_F32
+			: &SKD_TYPE_I64;
+		return skd_ir_print_imm(stream, shown, skd_const_instantiate(imm, type, shown));
 	} else if (type->kind == SKD_TYPE_KIND_ENUM) {
 		return skd_fmt(stream, "{}", (SKDSint64)imm);
 	} else if (type->kind == SKD_TYPE_KIND_DOMAIN) {
 		return skd_ir_print_imm(stream, skd_type_underlying(type), imm);
 	}
-	switch (type->as.scalar.kind) {
+	switch (skd_type_scalar_of(type).kind) {
 	case SKD_SCALAR_KIND_BOOL:  return skd_fmt(stream, "{}", (SKDBool)(imm != 0));
 	case SKD_SCALAR_KIND_SINT:  return skd_fmt(stream, "{}", (SKDSint64)imm);
 	case SKD_SCALAR_KIND_UINT:  return skd_fmt(stream, "{}", imm);
@@ -3639,7 +3822,7 @@ static void skd_ir_print_function(SKDStream* stream, const SKDIRModule* module,
 	skd_ir_print_file(stream, function->symbol.file);
 	skd_stream_print_char(stream, '\n');
 	if (body) {
-		const SKDLength constants = function->symbol.type->as.signature.constants;
+		const SKDLength constants = skd_type_sig_constants(function->symbol.type, ~(SKDLength)0);
 		SKDIRPrinter printer = { stream, module, function, 0, constants };
 		skd_ir_print_block(&printer, body, skd_agg(SKDIRTargets){ 0, 0, 0 });
 	}
@@ -3651,19 +3834,19 @@ static void skd_ir_print_alias(SKDStream* stream, const SKDIRAlias* alias) {
 	if (type->kind == SKD_TYPE_KIND_STRUCT) {
 		SKDUint32 builtin = 0;
 		skd_fmt(stream, "struct {} {{", type);
-		for (SKDLength n = skd_type_length(type), i = 0; i < n; i++) {
+		for skd_slice_enumerate(i, skd_type_fields(type)) {
+			const SKDTypeField* const field = skd_slice_addr(skd_type_fields(type), i);
 			const SKDString comma = i ? SKD_STRING(",") : SKD_STRING("");
-			const SKDType* const part = skd_slice_load(type->parts, i);
 			skd_stream_print(stream, comma);
 			if (skd_type_input(type, i, &builtin)) {
 				skd_fmt(stream, " [[context({})]]", builtin);
 			}
-			skd_fmt(stream, " {}: {}", type->as.structure.names[i], part);
+			skd_fmt(stream, " {}: {}", field->name, field->type);
 		}
 		skd_stream_print(stream, SKD_STRING(" }"));
 	} else if (type->kind == SKD_TYPE_KIND_ENUM) {
-		const SKDEnums enums = type->as.enumeration.enums;
-		skd_fmt(stream, "enum {} : {} {{", type, *skd_slice_data(type->parts));
+		const SKDEnums enums = skd_type_enums(type);
+		skd_fmt(stream, "enum {} : {} {{", type, skd_type_underlying(type));
 		for skd_slice_enumerate(i, enums) {
 			const SKDString comma = i ? SKD_STRING(",") : SKD_STRING("");
 			const SKDEnumerator* const enumerator = skd_slice_addr(enums, i);
@@ -3671,14 +3854,16 @@ static void skd_ir_print_alias(SKDStream* stream, const SKDIRAlias* alias) {
 		}
 		skd_stream_print(stream, SKD_STRING(" }"));
 	} else if (type->kind == SKD_TYPE_KIND_DOMAIN) {
-		const SKDType* const underlying = *skd_slice_data(type->parts);
-		const SKDRanges ranges = type->as.domain.ranges;
+		const SKDTypeDomain* const d = skd_type_as_domain(type);
+		const SKDType* const underlying = d->underlying;
+		const SKDTypeRange* const ranges = skd_type_domain_ranges(d);
 		skd_fmt(stream, "domain {} : {} {{", type, underlying);
-		for skd_slice_enumerate(i, ranges) {
-			const SKDRange range = skd_slice_load(ranges, i);
+		for (SKDLength i = 0; i < d->n_ranges; i++) {
+			const SKDTypeRange range = ranges[i];
 			skd_stream_print(stream, i ? SKD_STRING(", ") : SKD_STRING(" "));
 			skd_ir_print_imm(stream, underlying, range.low);
-			if (skd_type_domain_compare(underlying->as.scalar, range.low, range.high) < 0) {
+			const SKDScalarType scalar = skd_type_scalar_of(underlying);
+			if (skd_type_domain_compare(scalar, range.low, range.high) < 0) {
 				skd_stream_print(stream, SKD_STRING("..="));
 				skd_ir_print_imm(stream, underlying, range.high);
 			}
@@ -3766,8 +3951,7 @@ void skd_ir_editor_init(SKDIREditor* editor, SKDIRModule* module, SKDContext* ct
 	skd_memory_fill(editor, 0, sizeof *editor);
 	editor->module = module;
 	editor->ctx = ctx;
-	editor->none_type = skd_type_void();
-	editor->none_info.type = &editor->none_type;
+	editor->none_info.type = &SKD_TYPE_VOID;
 	editor->none_info.def = (SKDIRInst*)editor->none;
 	editor->infos = skd_acquire_scratch_vec(ctx, SKDIRValueInfo, 64);
 	editor->edits = skd_acquire_scratch_vec(ctx, SKDIREdit, 64);
