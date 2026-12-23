@@ -100,14 +100,14 @@ end
 target("shokado")
 	set_kind("static")
 	add_sources(SHOKADO_SRC .. "/*.c")
-	add_headerfiles(SHOKADO_SRC .. "/*.h")
+	add_headerfiles(SHOKADO_SRC .. "/(*.h)", SHOKADO_SRC .. "/(tab/*.inl)", SHOKADO_SRC .. "/(math/*.inl)")
 	add_includedirs(SHOKADO_SRC, {public = true})
 
 target("bento")
 	set_kind("static")
 	add_deps("shokado")
 	add_sources(BENTO_SRC .. "/*.c")
-	add_headerfiles(BENTO_SRC .. "/*.h")
+	add_headerfiles(BENTO_SRC .. "/(*.h)", BENTO_SRC .. "/(tab/*.inl)")
 	add_includedirs(BENTO_SRC, {public = true})
 
 -- Each src/bin/skd_NAME.c is a program skd-NAME
@@ -156,6 +156,10 @@ target("std")
 		depend.on_changed(function ()
 			os.vrunv(compiler, {"-o", output, input})
 		end, {files = {input, compiler}, dependfile = target:dependfile(output)})
+	end)
+	on_install(function (target)
+		local compiler = target:dep("bto-c"):targetfile()
+		os.cp(path.join(path.directory(compiler), "std.sbc"), path.join(target:installdir(), "bin") .. "/")
 	end)
 
 -- Helper scripts, run as `xmake unified`, `xmake format` and `xmake inventory`.
