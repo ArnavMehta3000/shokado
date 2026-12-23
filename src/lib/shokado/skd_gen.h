@@ -2,6 +2,7 @@
 #define SKD_GEN_H
 
 #include "skd_common.h"
+#include "skd_context.h"
 #include "skd_ir_pass.h"
 #include "skd_opt.h"
 
@@ -61,16 +62,20 @@ SKD_STATIC_ASSERT(SKD_LOWER_WORDS == 2, SKD_LOWER_FLAGS_FILLS_EVERY_WORD);
 	 | SKD_LOWER(TRAILING64, w) | SKD_LOWER(ZEROS, w) | SKD_LOWER(ROTATE, w) \
 	 | SKD_LOWER(SATURATING, w) | SKD_LOWER(MADSAT, w) | SKD_LOWER(ABSDIFF, w) \
 	 | SKD_LOWER(HALVING, w) | SKD_LOWER(MULHI, w) | SKD_LOWER(MUL24, w) | SKD_LOWER(PACKS, w) \
-	 | SKD_LOWER(SNORMS, w) | SKD_LOWER(WIDTHS, w))
+	 | SKD_LOWER(SNORMS, w) | SKD_LOWER(WIDTHS, w) | SKD_LOWER(FINDWIDTHS, w))
 #define SKD_LOWERS_NOT_DXIL(w) \
 	(SKD_LOWER(MAD, w) | SKD_LOWER(PACK8, w) | SKD_LOWER(DOTS, w) | SKD_LOWER(HALFDOT, w) \
 	 | SKD_LOWER(MSAD, w))
 #define SKD_LOWERS_GEOMETRY(w) \
 	(SKD_LOWER(DISTANCE, w) | SKD_LOWER(FACEFORWARD, w) | SKD_LOWER(REFRACT, w) \
 	 | SKD_LOWER(DETERMINANT, w) | SKD_LOWER(INVERSE, w) | SKD_LOWER(MODF, w) | SKD_LOWER(FREXP, w))
+#define SKD_LOWERS_FIND(w)       (SKD_LOWER(FINDLSB, w) | SKD_LOWER(FINDMSB, w))
 #define SKD_LOWERS_FUNCTIONS2(w) \
 	(SKD_LOWER(LEADING, w) | SKD_LOWER(TRAILING, w) | SKD_LOWER(SATURATING, w) \
 	 | SKD_LOWER(ABSDIFF, w) | SKD_LOWER(HALVING, w))
+#define SKD_LOWERS_VK_FUNCTIONS2(w) \
+	(SKD_LOWERS_FUNCTIONS2(w) | SKD_LOWER(ZEROS, w) | SKD_LOWER(LEADING64, w) \
+	 | SKD_LOWER(TRAILING64, w))
 
 enum SKDGenAPI {
 	SKD_GEN_API_NONE,
@@ -86,6 +91,7 @@ struct SKDGenEnvironment {
 };
 
 struct SKDGenOptions {
+	SKDString   target;
 	SKDString   entry;
 	SKDString   environment;
 	SKDUint32   version;
@@ -149,7 +155,7 @@ SKD_INLINE const SKDType* skd_lower_intern_reference(SKDIRPass* pass, const SKDT
                                                      SKDSpace space)
 {
 	const SKDType* reference = SKD_NULLPTR;
-	skd_type_intern_reference(&pass->module->types, pass->ctx, target, space, &reference);
+	skd_type_intern_ref(&pass->module->types, pass->ctx, target, space, &reference);
 	return reference;
 }
 
@@ -283,7 +289,7 @@ SKD_INLINE const SKDType* skd_gen_type_of(const SKDGenerator* generator, SKDIRVa
 }
 
 SKD_INLINE SKDBool skd_gen_is_word(const SKDType* type) {
-	return type->kind == SKD_TYPE_KIND_SCALAR && type->as.scalar.bits == 32;
+	return type->kind == SKD_TYPE_KIND_SCALAR && skd_type_scalar_of(type).bits == 32;
 }
 
 SKD_INLINE const SKDType* skd_gen_operand_type(const SKDGenerator* generator, const SKDIRInst* inst,
@@ -297,7 +303,7 @@ void skd_generator_find_entry(SKDGenerator* generator, SKDString target, SKDStat
 SKD_API SKDGenOptions skd_gen_default_options(void);
 SKDUint32 skd_gen_math(const SKDGenOptions* options, SKDUint32 fast);
 SKDStatus skd_gen_execute(SKDGenerator* generator, SKDLength size, SKDGenerator base,
-                          void (*execute)(void* udata));
+                          SKDExecute execute);
 void skd_gen_check(SKDGenerator* generator, const SKDIRFunction* fn);
 void skd_gen_check_scope(const SKDGenerator* generator, SKDUint32 scope, SKDStatus status);
 SKDBool skd_gen_is_constant(const SKDIRInst* inst, const SKDBool* constants);
@@ -305,12 +311,18 @@ SKDLayoutRule skd_gen_buffer_layout(const SKDType* contents);
 SKDString skd_gen_layout_name(SKDLayoutRule rule);
 SKDLayoutRule skd_gen_check_gl_buffer(SKDGenerator* generator, SKDIRBind bind, const SKDType* type);
 void skd_gen_check_gl_texels(SKDGenerator* generator, const SKDUint8* samples, SKDStatus status);
+void skd_gen_check_format(const SKDGenerator* generator, SKDIRFormat format, SKDUint8 api,
+                          SKDString api_name, SKDBool atomic, SKDStatus status);
 void skd_gen_walk(SKDGenerator* generator, SKDUint8* samples, SKDGenEnter enter, SKDGenVisit visit,
                   void* udata);
-SKD_API SKDStatus skd_gen(SKDString target, SKDIRModule* module, const SKDGenOptions* options,
-                          SKDStream* stream, SKDContext* ctx);
-SKD_API SKDStatus skd_gen_lower(SKDString target, SKDIRModule* module, const SKDGenOptions* options,
-                                SKDContext* ctx);
+SKD_API SKDStatus skd_gen(const SKDGenOptions* options, SKDIRModule* module, SKDStream* stream,
+                          SKDContext* ctx);
+SKD_API SKDStatus skd_gen_lower(const SKDGenOptions* options, SKDIRModule* module, SKDContext* ctx);
+// Internal VM code generator called by skd_vm_loader. VM bytecode is only trusted when built in
+// process, so the VM is not exposed in SKD_GEN_TARGETS; keeping it separate also lets tools that
+// only evaluate const fns (skd-link, bto-lsp) omit the GPU backends via --gc-sections.
+SKDStatus skd_gen_for_vm(const SKDGenOptions* options, SKDIRModule* module, SKDStream* stream,
+                         SKDContext* ctx);
 
 SKD_EXTERN_C_END
 

@@ -7,8 +7,26 @@
 #include "skd_system.h"
 #include "skd_stream.h"
 
+typedef struct BTOParser BTOParser;
 typedef SKDVec(BTOASTNode*) BTOParseList;
 typedef void (*BTOParseRule)(BTOParser* parser, BTOASTNode** node);
+
+struct BTOParser {
+	SKDContext*                          ctx;
+	SKDStatus                            status;
+	BTOAST*                              ast;
+	BTOLexer                             lexer;
+	SKDArray(BTOToken, BTO_PARSE_TOKENS) tokens;
+	SKDLength                            next;
+	BTOToken                             token; // reads as the end of the input while the parser unwinds
+	BTOToken                             held;  // the real token while the parser unwinds
+	SKDUint32                            depth;
+	SKDUint32                            peak;
+	SKDLength                            open;
+	SKDBool                              header;
+	SKDBool                              unwinding;
+	SKDLocation                          last;
+};
 
 static void bto_parse_expr(BTOParser* parser, BTOASTNode** expr);
 static void bto_parse_type(BTOParser* parser, BTOASTNode** type);
@@ -20,7 +38,6 @@ static void bto_parse_block(BTOParser* parser, BTOASTNode** block);
 static BTOASTNode* bto_parse_generic_args(BTOParser* parser, BTOASTKind kind, BTOToken name);
 static BTOASTNode* bto_parse_instance(BTOParser* parser, BTOASTNode* callee, SKDLocation loc);
 static void bto_parse_function(BTOParser* parser, BTOASTNode** fn);
-static void bto_parse_statement_body(BTOParser* parser, BTOASTNode** stmt);
 
 const BTOASTKindRow BTO_AST_KINDS[] = {
 #define BTO(name, text, cls, subjects, items) \
@@ -36,6 +53,60 @@ static const SKDString BTO_AST_ATTR_NAMES[] = {
 #define BTO(name, text, ...) SKD_STRING_INIT(text),
 #include "tab/attribute.inl"
 };
+
+const SKDString BTO_AST_CHANNELS[] = {
+	SKD_STRING_INIT("NONE"), SKD_STRING_INIT("R"), SKD_STRING_INIT("RG"),
+	SKD_STRING_INIT("RGBA"), SKD_STRING_INIT("R11G11B10"), SKD_STRING_INIT("RGB10A2")
+};
+
+const SKDString BTO_AST_ENCODINGS[] = {
+	SKD_STRING_INIT("F32"), SKD_STRING_INIT("F16"), SKD_STRING_INIT("I32"),
+	SKD_STRING_INIT("I16"), SKD_STRING_INIT("I8"), SKD_STRING_INIT("U32"),
+	SKD_STRING_INIT("U16"), SKD_STRING_INIT("U8"), SKD_STRING_INIT("UNORM16"),
+	SKD_STRING_INIT("UNORM8"), SKD_STRING_INIT("SNORM16"), SKD_STRING_INIT("SNORM8")
+};
+
+SKD_STATIC_ASSERT(SKD_COUNTOF(BTO_AST_CHANNELS) == BTO_CHANNELS_COUNT, BTOChannels);
+SKD_STATIC_ASSERT(SKD_COUNTOF(BTO_AST_ENCODINGS) == BTO_ENCODING_COUNT, BTOEncoding);
+
+SKDIRFormat bto_ast_image_format(BTOChannels channels, BTOEncoding encoding, SKDScalarKind texel) {
+	static const SKDUint8 TABLE[3][BTO_ENCODING_COUNT] = {
+		{
+			SKD_IR_FORMAT_R_F32, SKD_IR_FORMAT_R_F16, SKD_IR_FORMAT_R_I32, SKD_IR_FORMAT_R_I16,
+			SKD_IR_FORMAT_R_I8, SKD_IR_FORMAT_R_U32, SKD_IR_FORMAT_R_U16, SKD_IR_FORMAT_R_U8,
+			SKD_IR_FORMAT_R_UNORM16, SKD_IR_FORMAT_R_UNORM8, SKD_IR_FORMAT_R_SNORM16,
+			SKD_IR_FORMAT_R_SNORM8
+		},
+		{
+			SKD_IR_FORMAT_RG_F32, SKD_IR_FORMAT_RG_F16, SKD_IR_FORMAT_RG_I32, SKD_IR_FORMAT_RG_I16,
+			SKD_IR_FORMAT_RG_I8, SKD_IR_FORMAT_RG_U32, SKD_IR_FORMAT_RG_U16, SKD_IR_FORMAT_RG_U8,
+			SKD_IR_FORMAT_RG_UNORM16, SKD_IR_FORMAT_RG_UNORM8, SKD_IR_FORMAT_RG_SNORM16,
+			SKD_IR_FORMAT_RG_SNORM8
+		},
+		{
+			SKD_IR_FORMAT_RGBA_F32, SKD_IR_FORMAT_RGBA_F16, SKD_IR_FORMAT_RGBA_I32,
+			SKD_IR_FORMAT_RGBA_I16, SKD_IR_FORMAT_RGBA_I8, SKD_IR_FORMAT_RGBA_U32,
+			SKD_IR_FORMAT_RGBA_U16, SKD_IR_FORMAT_RGBA_U8, SKD_IR_FORMAT_RGBA_UNORM16,
+			SKD_IR_FORMAT_RGBA_UNORM8, SKD_IR_FORMAT_RGBA_SNORM16, SKD_IR_FORMAT_RGBA_SNORM8
+		}
+	};
+	if (channels == BTO_CHANNELS_NONE) {
+		return SKD_IR_FORMAT_NONE;
+	} else if (channels == BTO_CHANNELS_R11G11B10) {
+		return texel == SKD_SCALAR_KIND_FLOAT ? SKD_IR_FORMAT_R11G11B10 : SKD_IR_FORMAT_COUNT;
+	} else if (channels == BTO_CHANNELS_RGB10A2) {
+		if (texel == SKD_SCALAR_KIND_FLOAT) {
+			return SKD_IR_FORMAT_RGB10A2;
+		}
+		return texel == SKD_SCALAR_KIND_UINT ? SKD_IR_FORMAT_RGB10A2UI : SKD_IR_FORMAT_COUNT;
+	} else if (channels < BTO_CHANNELS_R || channels > BTO_CHANNELS_RGBA
+	        || encoding >= BTO_ENCODING_COUNT)
+	{
+		return SKD_IR_FORMAT_COUNT;
+	}
+	const SKDIRFormat format = (SKDIRFormat)TABLE[channels - BTO_CHANNELS_R][encoding];
+	return skd_ir_format_row(format)->kind == texel ? format : SKD_IR_FORMAT_COUNT;
+}
 
 SKD_STATIC_ASSERT(BTO_ATTR_BUILTINS + SKD_IR_BUILTIN_COUNT <= BTO_ATTR_UNKNOWN, BTOAttr);
 
@@ -284,7 +355,7 @@ SKDBool bto_ast_endless(const BTOASTNode* loop) {
 
 SKDBool bto_ast_has_const_params(const BTOASTNode* fn) {
 	const SKDType* const type = fn->resolved;
-	return type->kind == SKD_TYPE_KIND_SIGNATURE && type->as.signature.consts != 0
+	return skd_type_has_consts(type)
 	    && !bto_ast_primitive(fn);
 }
 
@@ -296,8 +367,31 @@ const BTOASTNode* bto_ast_chosen(const BTOASTNode* node) {
 }
 
 void bto_ast_init(BTOAST* ast, SKDContext* ctx) {
+	const SKDAllocator* const allocator = &ast->arena.allocator;
 	skd_memory_fill(ast, 0, sizeof *ast);
 	skd_arena_init(&ast->arena, ctx->system->allocator, 0);
+	skd_type_table_init(&ast->types, allocator, skd_acquire_seed(ctx));
+}
+
+void bto_ast_provide(BTOAST* ast, SKDContext* ctx, const BTOASTNode* call,
+                     const BTOASTNode* const* providers, SKDLength count)
+{
+	const BTOASTNode** const copy =
+		SKD_ALLOC_ARRAY(ctx, &ast->arena.allocator, const BTOASTNode*, count, false);
+	skd_memory_copy(copy, providers, sizeof *copy * count);
+	SKDUint32 found = 0;
+	if (skd_map_find(skd_pointer, &ast->provided, call, &found)) {
+		ast->provided.values[found] = copy;
+	} else {
+		skd_map_insert(ctx, skd_pointer, &ast->provided, call, copy);
+	}
+}
+
+const BTOASTNode* const* bto_ast_providers(const BTOAST* ast, const BTOASTNode* call) {
+	SKDUint32 found = 0;
+	return skd_map_find(skd_pointer, &ast->provided, call, &found)
+		? ast->provided.values[found]
+		: SKD_NULLPTR;
 }
 
 SKDBool bto_ast_new(SKDContext* ctx, BTOAST* ast, BTOASTKind kind, SKDLocation loc,
@@ -387,8 +481,11 @@ static void bto_parse_end(const BTOParser* parser, BTOASTNode* node) {
 	}
 }
 
+// Every recursive cycle in the parser must pass through bto_parse_descend (via BTO_PARSE_GUARDED)
+// or bto_parse_link, and every AST-wrapping loop must call bto_parse_link or bto_parse_descend.
+// tools/depth.py checks this on bto_parse.c.
 static void bto_parse_descend(BTOParser* parser) {
-	if (parser->depth >= BTO_PARSE_DEPTH) {
+	if (parser->depth >= SKD_DEPTH) {
 		bto_parse_fail(parser, "stack overflow");
 	} else {
 		parser->depth++;
@@ -397,7 +494,7 @@ static void bto_parse_descend(BTOParser* parser) {
 }
 
 static void bto_parse_link(BTOParser* parser, SKDUint32 depth) {
-	if (parser->peak >= BTO_PARSE_DEPTH) {
+	if (parser->peak >= SKD_DEPTH) {
 		bto_parse_fail(parser, "stack overflow");
 	} else {
 		parser->depth = depth + 1;
@@ -1003,14 +1100,17 @@ static void bto_parse_bit_value(BTOParser* parser, BTOASTNode** field) {
 	bto_parse_bit_width(parser, pair, field);
 }
 
-static BTOASTNode* bto_parse_pack(BTOParser* parser, SKDLocation loc) {
+static void bto_parse_pack_rule(BTOParser* parser, BTOASTNode** pack) {
+	const SKDLocation loc = parser->token.location;
 	const BTOParseRule rule = bto_parse_bit_value;
 	bto_parse_advance(parser);
 	if (parser->token.kind == BTO_TOKEN_GT) {
 		bto_parse_fail_unexpected(parser, "a bit field", false);
 	}
-	return bto_parse_list(parser, SKD_NULLPTR, BTO_TOKEN_GT, rule, true, 0, BTO_AST_PACK, loc);
+	*pack = bto_parse_list(parser, SKD_NULLPTR, BTO_TOKEN_GT, rule, true, 0, BTO_AST_PACK, loc);
 }
+
+BTO_PARSE_GUARDED(pack, bto_parse_pack_rule(parser, node))
 
 static void bto_parse_primary(BTOParser* parser, BTOASTNode** primary) {
 	const SKDLocation loc = parser->token.location;
@@ -1038,7 +1138,7 @@ static void bto_parse_primary(BTOParser* parser, BTOASTNode** primary) {
 	} else if (kind == BTO_TOKEN_LBRACE && !parser->header) {
 		*primary = bto_parse_compound(parser, SKD_NULLPTR, loc);
 	} else if (kind == BTO_TOKEN_LT) {
-		*primary = bto_parse_pack(parser, loc);
+		bto_parse_pack(parser, primary);
 	} else {
 		bto_parse_poison(parser, POISON_EXPR, "an expression", primary);
 	}
@@ -1340,7 +1440,7 @@ static void bto_parse_pattern_item(BTOParser* parser, BTOASTNode** item) {
 	}
 }
 
-static void bto_parse_pattern(BTOParser* parser, BTOASTNode** pattern) {
+static void bto_parse_pattern_rule(BTOParser* parser, BTOASTNode** pattern) {
 	const SKDLocation loc = parser->token.location;
 	const BTOTokenKind open = parser->token.kind;
 	BTOTokenKind close = (BTOTokenKind)(open + 1);
@@ -1364,6 +1464,8 @@ static void bto_parse_pattern(BTOParser* parser, BTOASTNode** pattern) {
 		}
 	}
 }
+
+BTO_PARSE_GUARDED(pattern, bto_parse_pattern_rule(parser, node))
 
 static void bto_parse_const_rest(BTOParser* parser, SKDLocation loc, BTOASTNode** constant) {
 	SKDString name = skd_string_make(SKD_NULLPTR, 0);
@@ -1588,21 +1690,24 @@ static void bto_parse_compile_time(BTOParser* parser, SKDBool inside, BTOASTNode
 }
 
 static void bto_parse_mark_scope(BTOASTNode* node, BTOTokenKind scope) {
-	BTOASTNode* const next = bto_ast_child(node, 3);
-	node->op = scope;
-	if (next && next->kind == BTO_AST_IF) {
-		bto_parse_mark_scope(next, scope);
-	}
+	do {
+		node->op = scope;
+		node = node->kind == BTO_AST_IF ? bto_ast_child(node, 3) : SKD_NULLPTR;
+	} while (node && node->kind == BTO_AST_IF);
 }
 
 static void bto_parse_scoped(BTOParser* parser, BTOASTNode** stmt) {
 	const BTOToken token = parser->token;
 	bto_parse_advance(parser);
-	if (parser->token.kind != BTO_TOKEN_IF && parser->token.kind != BTO_TOKEN_FOR) {
+	const SKDLocation loc = parser->token.location;
+	if (parser->token.kind == BTO_TOKEN_IF) {
+		bto_parse_if(parser, false, loc, stmt);
+	} else if (parser->token.kind == BTO_TOKEN_FOR) {
+		*stmt = bto_parse_headed(parser, BTO_AST_FOR, loc, bto_parse_for_head, 4);
+	} else {
 		bto_parse_poison(parser, POISON_STMT, "'if' or 'for'", stmt);
 		return;
 	}
-	bto_parse_statement_body(parser, stmt);
 	bto_parse_end(parser, *stmt);
 	(*stmt)->location[0] = token.location;
 	bto_parse_mark_scope(*stmt, token.kind);
@@ -1944,18 +2049,15 @@ static void bto_parse_declaration_body(BTOParser* parser, BTOASTNode** decl) {
 
 BTO_PARSE_GUARDED(declaration, bto_parse_attributed(parser, bto_parse_declaration_body, node))
 
-void bto_parse_init(BTOParser* parser, BTOAST* ast) {
-	skd_memory_fill(parser, 0, sizeof *parser);
-	parser->ast = ast;
-}
-
-static void bto_parse_execute(void* udata) {
+static void bto_parse_execute(SKDStack* stack, void* udata) {
+	(void)stack;
 	BTOParser* const parser = (BTOParser*)udata;
 	BTOAST* const ast = parser->ast;
 	const SKDFilesystem* const filesystem = parser->ctx->system->filesystem;
 	const SKDAllocator* const allocator = &ast->arena.allocator;
 	bto_lex_init(&parser->lexer, ast->source);
 	skd_lines_init(parser->ctx, &ast->lines, allocator, ast->source);
+	skd_map_new(parser->ctx, &ast->provided, allocator, skd_acquire_seed(parser->ctx), 8);
 	const SKDStatus resolved = filesystem
 		? skd_file_abspath(filesystem, ast->name, allocator, &ast->path)
 		: SKD_STATUS_OK;
@@ -1974,19 +2076,22 @@ static void bto_parse_execute(void* udata) {
 	ast->root = root;
 }
 
-SKDStatus bto_parse(BTOParser* parser, SKDString name, SKDString source, SKDContext* ctx) {
-	BTOAST* const ast = parser->ast;
+SKDStatus bto_parse_syntax(SKDString name, SKDString source, BTOAST* ast, SKDContext* ctx) {
+	BTOParser parser;
+	bto_ast_init(ast, ctx);
+	skd_memory_fill(&parser, 0, sizeof parser);
+	parser.ast = ast;
+	parser.ctx = ctx;
 	ast->name = name;
 	ast->source = source;
-	parser->ctx = ctx;
 	if (skd_string_length(source) >= (SKDLength)SKD_LOCATION_NONE) {
 		const SKDDiagnostic diag = bto_ast_diagnostic(ast, SKD_STATUS_INVALID, SKD_LOCATION_NONE);
 		skd_report(ctx, diag, "source does not fit in the location space");
 		return SKD_STATUS_INVALID;
 	}
 	skd_profile_begin(ctx, SKD_STRING("parse"));
-	const SKDStatus status = skd_context_execute(ctx, bto_parse_execute, parser);
-	return skd_profile_end(ctx, status == SKD_STATUS_OK ? parser->status : status);
+	const SKDStatus status = skd_context_execute(ctx, bto_parse_execute, &parser);
+	return skd_profile_end(ctx, status == SKD_STATUS_OK ? parser.status : status);
 }
 
 static const BTOASTNode* bto_ast_next(const BTOASTNode* node, SKDLength* at) {

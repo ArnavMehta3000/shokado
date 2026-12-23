@@ -152,6 +152,7 @@ typedef struct SKDAllocator   SKDAllocator;
 typedef struct SKDDiagnostic  SKDDiagnostic;
 typedef struct SKDLines       SKDLines;
 typedef struct SKDContext     SKDContext;
+typedef struct SKDStack       SKDStack;
 typedef struct SKDVersion     SKDVersion;
 typedef struct SKDVecHeader   SKDVecHeader;
 typedef struct SKDBitset      SKDBitset;
@@ -213,6 +214,9 @@ typedef SKDUint32          SKDLocation;
 #define skd_array_store(array, index, value) (*skd_array_addr(array, index) = (value))
 #define skd_array_pop(array) ((array).buffer[--(array).length])
 #define skd_array_resize(dst, size) ((dst).length = (size))
+
+#define SKDClosure(Fn)      struct { Fn fn; void* udata; }
+#define SKDConstClosure(Fn) struct { Fn fn; const void* udata; }
 
 typedef SKDSlice(SKDUint8) SKDString;
 typedef SKDSlice(SKDUint8) SKDBytes;
@@ -600,6 +604,9 @@ SKD_INLINE SKDUint64 skd_brev(SKDUint64 x, SKDUint32 bits) {
 	return (x >> 32 | x << 32) >> (64 - bits);
 }
 
+SKD_INLINE SKDLength skd_bitset_length(const SKDBitset* bitset) {
+	return bitset->size;
+}
 SKD_INLINE SKDBitsetWord skd_bitset_bit(SKDLength idx) {
 	return (SKDBitsetWord)1 << (idx & (SKD_BITSET_BITS - 1));
 }

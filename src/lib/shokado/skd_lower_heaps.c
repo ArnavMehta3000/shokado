@@ -49,7 +49,8 @@ static SKDBool skd_lower_heaps_derives_at(SKDLowerHeaps* heaps, const SKDIRInst*
 static SKDBool skd_lower_heaps_decide(SKDLowerHeaps* heaps, SKDIRValue value) {
 	const SKDIRInst* const inst = skd_ir_value_def(heaps->pass.function, value);
 	const SKDType* const type = skd_ir_value_type(heaps->pass.function, value);
-	const SKDBool aggregate = !skd_type_is_handle(type) && skd_type_handles(skd_type_nonref(type));
+	const SKDBool aggregate = !skd_type_is_handle(type)
+	                       && skd_type_has_handles(skd_type_nonref(type));
 	const SKDIRGlobal* global = SKD_NULLPTR;
 	if (!inst) {
 		return false;
@@ -161,7 +162,7 @@ static SKDIROperand skd_lower_heaps_index(SKDLowerHeaps* heaps, SKDLowerPlace at
 	if (aggregate->kind == SKD_TYPE_KIND_STRUCT) {
 		return skd_ir_literal(skd_const_offset(aggregate, index.word));
 	}
-	const SKDUint64 stride = skd_type_elem(aggregate)->leaves;
+	const SKDUint64 stride = skd_type_leaves(skd_type_elem(aggregate));
 	if (index.literal) {
 		return skd_ir_literal(index.word * stride);
 	}
@@ -206,7 +207,6 @@ static SKDIROperand skd_lower_heaps_slot(SKDLowerHeaps* heaps, SKDIRValue value)
 	SKDIRPass* const pass = &heaps->pass;
 	const SKDIRInst* const inst = skd_ir_value_def(heaps->pass.function, value);
 	const SKDLowerPlace at = skd_lower_site(heaps->sites, value);
-	SKDIROperand operands[SKD_IR_LIMIT] = { SKD_IR_NONE };
 	SKDIROperand slot = SKD_IR_NONE;
 	if (heaps->lowered[value]) {
 		return heaps->slots[value];
@@ -227,12 +227,14 @@ static SKDIROperand skd_lower_heaps_slot(SKDLowerHeaps* heaps, SKDIRValue value)
 		const SKDIROperand offset = skd_lower_heaps_index(heaps, at, inst, type);
 		slot = skd_lower_heaps_add(heaps, at, base, offset);
 	} else if (opcode == SKD_IR_SELECT) {
+		SKDIROperand operands[3];
 		operands[0] = skd_ir_operand(inst, 0);
 		operands[1] = skd_lower_heaps_slot(heaps, skd_ir_index(inst, 1));
 		operands[2] = skd_lower_heaps_slot(heaps, skd_ir_index(inst, 2));
 		slot = skd_lower_insert(pass, at, SKD_IR_SELECT, &SKD_TYPE_U32, operands, 3);
 	} else {
 		const SKDLength n_operands = skd_slice_length(skd_ir_operands(inst));
+		SKDIROperand* const operands = skd_alloca_array(&pass->stack, SKDIROperand, n_operands);
 		for (SKDLength i = 0; i < n_operands; i++) {
 			operands[i] = skd_ir_operand(inst, i);
 		}

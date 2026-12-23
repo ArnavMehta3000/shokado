@@ -43,7 +43,7 @@ static void skd_opt_sroa_assign_leaves(SKDOptSROA* sroa, SKDIRValue value, SKDLe
 
 static SKDLength skd_opt_sroa_width(SKDOptSROA* sroa, const SKDType* type) {
 	const SKDLength width = skd_opt_sroa_count(sroa, type);
-	if (width != 0 || type->kind == SKD_TYPE_KIND_REFERENCE || skd_type_is_handle(type)) {
+	if (width != 0 || type->kind == SKD_TYPE_KIND_REF || skd_type_is_handle(type)) {
 		return width;
 	}
 	return 1;
@@ -52,7 +52,7 @@ static SKDLength skd_opt_sroa_width(SKDOptSROA* sroa, const SKDType* type) {
 // are split into leaves. Types that stay whole count 0.
 static SKDOptSROAShape skd_opt_sroa_shape(SKDOptSROA* sroa, const SKDType* type) {
 	SKDContext* const ctx = sroa->pass.ctx;
-	const SKDBool sequence = type->kind == SKD_TYPE_KIND_ARRAY || type->kind == SKD_TYPE_KIND_TABLE;
+	const SKDBool sequence = skd_type_is_sequence(type);
 	const SKDLength n_members = skd_type_length(type);
 	SKDOptSROAShape shape = { 0, 0, 0 };
 	SKDUint32 found = 0;
@@ -60,7 +60,9 @@ static SKDOptSROAShape skd_opt_sroa_shape(SKDOptSROA* sroa, const SKDType* type)
 		return shape;
 	} else if (skd_map_find(skd_pointer, &sroa->shapes, type, &found)) {
 		return sroa->shapes.values[found];
-	} else if (sequence && skd_set_find(skd_pointer, &sroa->indexed, type, &found)) {
+	} else if (sequence && (skd_type_size(type) > SKD_VALUE_LIMIT
+	                     || skd_set_find(skd_pointer, &sroa->indexed, type, &found)))
+	{
 		goto cleanup;
 	} else if (!sequence && type->kind != SKD_TYPE_KIND_STRUCT) {
 		goto cleanup;
@@ -213,7 +215,8 @@ static void skd_opt_sroa_split_phi(SKDOptSROA* sroa, SKDIRBlock* block, SKDLengt
 	const SKDBool phi = opcode == SKD_IR_PHI;
 	const SKDIRValues operands = skd_ir_operands(inst);
 	const SKDUint32 n_operands = (SKDUint32)skd_slice_length(operands);
-	SKDIROperand picks[SKD_IR_LIMIT] = { SKD_IR_NONE };
+	SKDIROperand* const picks =
+		SKD_ALLOC_ARRAY(ctx, &sroa->pass.stack.arena->allocator, SKDIROperand, n_operands, true);
 	const SKDOptSROAShape shape = skd_opt_sroa_shape(sroa, type);
 	SKDLength a = 0;
 	SKDLength b = 0;
