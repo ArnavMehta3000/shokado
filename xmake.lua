@@ -9,7 +9,7 @@
 --   xmake project -k compile_commands   for clangd and other language servers
 
 set_project("shokado")
-set_version("0.1.0-alpha")
+set_version("0.1.1-alpha")
 set_xmakever("2.8.0")
 
 add_rules("mode.debug", "mode.release")
